@@ -1,0 +1,4087 @@
+--[[
+    velocity_roblox.lua — Roblox/Luau port of the "velocity" ImGui menu.
+
+    Single-file ScreenGui for third-party executors (uses gethui / syn.protect_gui when present).
+    The UI layer stores every option in `Velocity`; hook your game logic to:
+
+        Velocity.onChange = function(id, value) ... end
+        Velocity.get("ragebot_aimbot/7@2")      -- effective value (hold binds included)
+        Velocity.Hud.scoped = true              -- scope overlay
+        Velocity.Hud.seconds = 32.5             -- bomb timer
+        Velocity.Hud.spectators = { "neon" }    -- spectator list
+        Velocity.logHit("neon", 42, "chest")    -- top-left notification
+        Velocity.logMiss("spread")
+
+    Controls:
+        RightShift          open / close the window (or double-tap the logo)
+        drag the logo       move the window
+        Ctrl+F              search
+        right-click a check bind it (toggle / hold on / hold off, Esc clears)
+        "..." on a check    its nested options
+        right-click an equipped skin (or "..." on it) — stattrak / wear / seed / remove
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TextService = game:GetService("TextService")
+local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait(0.05)
+    LocalPlayer = Players.LocalPlayer
+end
+
+-- ============================================================================
+-- executor adapter
+-- ============================================================================
+
+local function rawGlobal(name)
+    if name == "gethui" then local ok, v = pcall(function() return gethui end); return ok and v or nil end
+    if name == "protect_gui" then local ok, v = pcall(function() return protect_gui end); return ok and v or nil end
+    if name == "writefile" then local ok, v = pcall(function() return writefile end); return ok and v or nil end
+    if name == "readfile" then local ok, v = pcall(function() return readfile end); return ok and v or nil end
+    if name == "isfile" then local ok, v = pcall(function() return isfile end); return ok and v or nil end
+    if name == "setclipboard" then local ok, v = pcall(function() return setclipboard end); return ok and v or nil end
+    if name == "toclipboard" then local ok, v = pcall(function() return toclipboard end); return ok and v or nil end
+    if name == "getclipboard" then local ok, v = pcall(function() return getclipboard end); return ok and v or nil end
+    if name == "syn" then local ok, v = pcall(function() return syn end); return ok and v or nil end
+    return nil
+end
+
+local function global(name)
+    local ok, env = pcall(getfenv, 0)
+    if ok and type(env) == "table" and env[name] ~= nil then
+        return env[name]
+    end
+    local ok2, v = pcall(function() return _G[name] end)
+    if ok2 and v ~= nil then
+        return v
+    end
+    local v3 = rawGlobal(name)
+    if v3 ~= nil then return v3 end
+    return nil
+end
+
+local executor = {
+    gethui = global("gethui"),
+    protect_gui = global("protect_gui"),
+    syn = global("syn"),
+    writefile = global("writefile"),
+    readfile = global("readfile"),
+    isfile = global("isfile"),
+}
+
+local clipboardSet = global("setclipboard") or global("toclipboard") or global("writeclipboard")
+local clipboardGet = global("getclipboard") or global("readclipboard")
+local clipboardTable = global("Clipboard") or global("clipboard")
+if not clipboardSet and type(clipboardTable) == "table" and type(clipboardTable.set) == "function" then
+    clipboardSet = function(s) return clipboardTable.set(s) end
+end
+if not clipboardGet and type(clipboardTable) == "table" and type(clipboardTable.get) == "function" then
+    clipboardGet = function() return clipboardTable.get() end
+end
+
+-- ============================================================================
+-- small helpers
+-- ============================================================================
+
+local W, H = 700, 450
+local GAP, SIDE, BAR = 8, 42, 35
+local BODY_X, BODY_Y = 2 * GAP + SIDE, 2 * GAP + BAR
+local BODY_W, BODY_H = W - BODY_X - GAP, H - BODY_Y - GAP
+
+local FONT = Enum.Font.GothamMedium
+local FONT_BOLD = Enum.Font.GothamBold
+local TEXT = 13
+
+local function rgb(r, g, b)
+    return Color3.fromRGB(r, g, b)
+end
+
+local function A(a)
+    return 1 - math.clamp(a, 0, 255) / 255
+end
+
+local function blend(fg, bg, t)
+    t = math.clamp(t or 1, 0, 1)
+    return Color3.new(
+        fg.R * t + bg.R * (1 - t),
+        fg.G * t + bg.G * (1 - t),
+        fg.B * t + bg.B * (1 - t)
+    )
+end
+
+local function now()
+    return os.clock()
+end
+
+local widthCache, widthCacheCount = {}, 0
+local function textWidth(s, size)
+    s = tostring(s or "")
+    size = size or TEXT
+    local key = size .. "\0" .. s
+    local cached = widthCache[key]
+    if cached then return cached end
+    local w
+    if s == "" then
+        w = 0
+    else
+        local ok, v = pcall(TextService.GetTextSize, TextService, s, size, FONT, Vector2.new(10000, 100))
+        if ok and typeof(v) == "Vector2" then
+            w = v.X
+        else
+            w = #s * size * 0.62
+        end
+    end
+    if widthCacheCount > 4096 then
+        widthCache = {}
+        widthCacheCount = 0
+    end
+    widthCache[key] = w
+    widthCacheCount = widthCacheCount + 1
+    return w
+end
+
+local function corner(inst, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = inst
+    return c
+end
+
+local function rect(parent, x, y, w, h, color, transparency, radius)
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.Position = UDim2.fromOffset(x or 0, y or 0)
+    f.Size = UDim2.fromOffset(w or 0, h or 0)
+    f.BackgroundColor3 = color or Color3.new(1, 1, 1)
+    f.BackgroundTransparency = transparency or 0
+    if radius and radius > 0 then
+        local lim = math.min(radius, math.min(w or 0, h or 0) / 2)
+        if lim > 0 then corner(f, lim) end
+    end
+    f.Parent = parent
+    return f
+end
+
+local function circle(parent, cx, cy, size, color, transparency, z)
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Position = UDim2.fromOffset(cx, cy)
+    f.Size = UDim2.fromOffset(size, size)
+    f.BackgroundColor3 = color
+    f.BackgroundTransparency = transparency or 0
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(1, 0)
+    c.Parent = f
+    if z then f.ZIndex = z end
+    f.Parent = parent
+    return f
+end
+
+local function textLabel(parent, s, x, y, w, h, color, size, align, font)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.BorderSizePixel = 0
+    l.Position = UDim2.fromOffset(x or 0, y or 0)
+    l.Size = UDim2.fromOffset(w or 0, h or 0)
+    l.Text = s or ""
+    l.TextColor3 = color or Color3.new(1, 1, 1)
+    l.TextSize = size or TEXT
+    l.Font = font or FONT
+    l.TextXAlignment = align or Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Center
+    l.RichText = false
+    l.TextTruncate = Enum.TextTruncate.AtEnd
+    l.Parent = parent
+    return l
+end
+
+local function button(parent, x, y, w, h)
+    local b = Instance.new("TextButton")
+    b.BackgroundTransparency = 1
+    b.BorderSizePixel = 0
+    b.AutoButtonColor = false
+    b.Text = ""
+    b.Size = UDim2.fromOffset(w or 0, h or 0)
+    b.Position = UDim2.fromOffset(x or 0, y or 0)
+    b.Parent = parent
+    return b
+end
+
+local function lineBox(parent, x1, y1, x2, y2, thickness, color, transparency, z)
+    local dx, dy = x2 - x1, y2 - y1
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 0.001 then len = 0.001 end
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
+    f.Size = UDim2.fromOffset(len, thickness)
+    f.BackgroundColor3 = color
+    f.BackgroundTransparency = transparency or 0
+    f.Rotation = math.deg(math.atan2(dy, dx))
+    if z then f.ZIndex = z end
+    f.Parent = parent
+    return f
+end
+
+-- vector icons (drawn with frames, so no icon font is needed)
+local function glyph(parent, kind, cx, cy, color, z)
+    local function add(o)
+        if z then o.ZIndex = z end
+        return o
+    end
+    local function box(x, y, w, h, r)
+        return add(rect(parent, cx + x, cy + y, w, h, color, 0, r or 0))
+    end
+    local function dot(x, y, d)
+        return add(circle(parent, cx + x, cy + y, d, color, 0))
+    end
+    local function line(x1, y1, x2, y2, t)
+        return add(lineBox(parent, cx + x1, cy + y1, cx + x2, cy + y2, t or 1.6, color, 0))
+    end
+    local function ringAt(x, y, r, t)
+        local f = rect(parent, cx + x - r, cy + y - r, r * 2, r * 2, color, 1)
+        corner(f, r)
+        local s = Instance.new("UIStroke")
+        s.Color = color
+        s.Thickness = t or 1.5
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = f
+        return add(f)
+    end
+
+    if kind == "logo" then
+        line(-5, -4, -0.5, 4, 2.4)
+        line(-0.5, 4, 6, -5, 2.4)
+    elseif kind == "search" then
+        ringAt(-1.5, -1.5, 5, 1.6)
+        line(2.5, 2.5, 7, 7, 1.8)
+    elseif kind == "close" then
+        line(-5, -5, 5, 5, 1.8)
+        line(5, -5, -5, 5, 1.8)
+    elseif kind == "crosshair" then
+        ringAt(0, 0, 6, 1.5)
+        line(0, -9.5, 0, -4, 1.5)
+        line(0, 4, 0, 9.5, 1.5)
+        line(-9.5, 0, -4, 0, 1.5)
+        line(4, 0, 9.5, 0, 1.5)
+        dot(0, 0, 2.6)
+    elseif kind == "eye" then
+        local f = rect(parent, cx - 8.5, cy - 5.5, 17, 11, color, 1)
+        corner(f, 5.5)
+        local s = Instance.new("UIStroke")
+        s.Color = color
+        s.Thickness = 1.5
+        s.Parent = f
+        add(f)
+        dot(0, 0, 4)
+    elseif kind == "person" then
+        dot(0, -4, 7.5)
+        box(-6.5, 0.5, 13, 6.5, 3.2)
+    elseif kind == "globe" then
+        ringAt(0, 0, 7, 1.5)
+        line(-6.5, 0, 6.5, 0, 1.3)
+        local f = rect(parent, cx - 3.2, cy - 7, 6.4, 14, color, 1)
+        corner(f, 3.2)
+        local s = Instance.new("UIStroke")
+        s.Color = color
+        s.Thickness = 1.3
+        s.Parent = f
+        add(f)
+    elseif kind == "diamond" then
+        local f = box(-4.6, -4.6, 9.2, 9.2, 2)
+        f.Rotation = 45
+    elseif kind == "sliders" then
+        line(-7.5, -5, 7.5, -5, 1.6)
+        line(-7.5, 0, 7.5, 0, 1.6)
+        line(-7.5, 5, 7.5, 5, 1.6)
+        dot(2.5, -5, 4)
+        dot(-3, 0, 4)
+        dot(3, 5, 4)
+    elseif kind == "menu" then
+        for _, yy in ipairs({ -5, 0, 5 }) do
+            dot(-6, yy, 2.8)
+            line(-2.5, yy, 7, yy, 1.7)
+        end
+    elseif kind == "keyboard" then
+        local f = rect(parent, cx - 8.5, cy - 5.5, 17, 11, color, 1)
+        corner(f, 2.5)
+        local s = Instance.new("UIStroke")
+        s.Color = color
+        s.Thickness = 1.4
+        s.Parent = f
+        add(f)
+        dot(-4, -1.5, 1.8)
+        dot(0, -1.5, 1.8)
+        dot(4, -1.5, 1.8)
+        line(-3.5, 2.2, 3.5, 2.2, 1.4)
+    elseif kind == "check" then
+        line(-4.5, 0, -1.5, 3.6, 2.1)
+        line(-1.5, 3.6, 5, -4.2, 2.1)
+    elseif kind == "cross" then
+        line(-4.2, -4.2, 4.2, 4.2, 2.1)
+        line(4.2, -4.2, -4.2, 4.2, 2.1)
+    end
+end
+
+-- ============================================================================
+-- themes
+-- ============================================================================
+
+local themes = {
+    { accent = rgb(173, 192, 255), dark = rgb(17, 17, 17), text = rgb(221, 229, 255), elevated = rgb(31, 31, 35) },
+    { accent = rgb(190, 164, 255), dark = rgb(18, 17, 23), text = rgb(235, 229, 255), elevated = rgb(34, 31, 43) },
+    { accent = rgb(122, 224, 181), dark = rgb(14, 20, 19), text = rgb(222, 246, 238), elevated = rgb(25, 39, 35) },
+    { accent = rgb(255, 171, 112), dark = rgb(22, 17, 15), text = rgb(255, 232, 214), elevated = rgb(43, 32, 26) },
+    { accent = rgb(210, 214, 224), dark = rgb(18, 18, 20), text = rgb(232, 235, 242), elevated = rgb(35, 35, 39) },
+}
+
+local C = {}
+
+local function setTheme(index)
+    index = math.clamp(math.floor(index or 1), 1, #themes)
+    local t = themes[index]
+    C = {
+        index = index,
+        accent = t.accent,
+        dark = t.dark,
+        text = t.text,
+        elevated = t.elevated,
+        window = t.elevated,
+        card = blend(t.dark, t.elevated, 118 / 255),
+        input = blend(t.dark, t.elevated, 70 / 255),
+        popup = t.elevated,
+        child = blend(t.dark, t.elevated, 88 / 255),
+        checkbox = blend(t.dark, t.elevated, 180 / 255),
+        dim = blend(t.accent, t.dark, 145 / 255),
+        muted = blend(t.accent, t.dark, 85 / 255),
+        hoverCard = blend(t.accent, t.elevated, 30 / 255),
+        selected = blend(t.accent, t.elevated, 42 / 255),
+        hoverRow = blend(t.accent, t.elevated, 32 / 255),
+    }
+    return C
+end
+
+-- ============================================================================
+-- persistent state
+-- ============================================================================
+
+local state = {
+    open = true,
+    page = 0, tab = 0,
+    weapon = { [0] = 0, [1] = 0 },
+    playerGroup = 0,
+    searching = false, query = "", focusSearch = false,
+    results = {},
+    skin = -1, skinFilter = "",
+    theme = 1,
+    confirm = 0, confirmTimeout = 0,
+    selectedConfig = "", configFilter = "", status = "",
+    listening = "",
+    target = nil, highlightUntil = 0, scrollTo = false,
+    pillX = 0, pillPage = -1,
+}
+
+local values = {}
+local downKeys = {}
+local focusedBox = nil
+local hoveredBind = nil
+local hoveredCatalog = nil
+local dragUpdate, dragFinish, dragActive = nil, nil, false
+
+-- forward declarations
+local Velocity = {}
+local gui, hudLayer, window, content, body, windowStroke, windowScaleObj, hudScaleObj
+local windowScale = 1
+local bodyW, bodyH = BODY_W, BODY_H
+
+local renderWindow, renderBody, renderPanels, renderSearch, renderCatalog, renderConfigs
+local buildHud, updateHud, refreshAll, closePopup, openPopup, placePopup
+local openBindPopup, openOptionsPopup, openNumberPopup, openColorPopup, openChoicePopup, openDetailsPopup
+local updateScale, setOpen, clearBody, refreshSearchResults
+local buildWidget, fieldHeight
+
+local panelRegistry, popupRegistry = {}, {}
+local animChecks, animHighlights = {}, {}
+local animPill = nil
+local widgetPositions = {}
+local activePopup = nil
+
+-- ============================================================================
+-- layout (ported 1:1 from layout.inl)
+-- ============================================================================
+
+local pages = {
+    { name = "ragebot", tabs = { "pistol", "smg", "rifle", "shotgun", "sniper", "lmg" } },
+    { name = "legitbot", tabs = { "pistol", "smg", "rifle", "shotgun", "sniper", "lmg" } },
+    { name = "player", tabs = { "enemies", "allies", "local" } },
+    { name = "world", tabs = { "esp", "scene", "weather" } },
+    { name = "skins", tabs = { "guns", "knives", "gloves", "agents" } },
+    { name = "misc", tabs = { "main", "removals", "camera", "hud" } },
+    { name = "config", tabs = { "general" } },
+}
+
+local pageGlyphs = { "crosshair", "eye", "person", "globe", "diamond", "sliders", "menu" }
+
+local function check(label, initial, children, key, mode)
+    return {
+        kind = "check", label = label, initial = initial and 1 or 0,
+        popup = children or {}, key = key, mode = mode or 0,
+    }
+end
+
+local function number(label, lo, hi, default, fmt)
+    return { kind = "number", label = label, initial = default, lo = lo, hi = hi, fmt = fmt }
+end
+
+local function choice(label, options, default)
+    return { kind = "choice", label = label, options = options, initial = default or 0 }
+end
+
+local function multi(label, options, default)
+    return { kind = "multi", label = label, options = options, initial = default or 0 }
+end
+
+local function picker(label)
+    return { kind = "picker", label = label }
+end
+
+local function edit(label)
+    return { kind = "edit", label = label }
+end
+
+local function sep()
+    return { kind = "sep", label = "" }
+end
+
+local MATERIALS = {
+    "liquid", "metallic", "matte", "flat", "bloom", "outlines", "glow", "electric", "distortion",
+    "hologram", "pearl", "liquid (iz)", "matte (iz)", "flat (iz)", "bloom (iz)", "outlines (iz)",
+    "glow (iz)", "distortion (iz)", "hologram (iz)",
+}
+local SOUND_TYPES = {
+    "shop click", "home click", "bell", "killcard", "bullet casing", "coin pickup", "item drop",
+    "popcan", "key press", "custom",
+}
+
+local function material()
+    return choice("material", MATERIALS, 0)
+end
+
+local function barOptions()
+    return {
+        choice("position", { "left", "top", "bottom" }, 0),
+        check("outline", false),
+        check("gradient", false),
+        check("show value", false),
+        check("glow", true),
+        picker("full color"),
+        picker("low color"),
+        picker("background"),
+        picker("outline color"),
+        picker("text color"),
+        picker("glow color"),
+        number("glow strength", 0.1, 1.0, 1, "%.2f"),
+    }
+end
+
+local cards = {
+    -- ------------------------------------------------------------------ ragebot
+    { name = "ragebot_aimbot", page = 0, mask = 63, column = 0, fields = {
+        check("enabled", true),
+        check("silent", true),
+        check("no spread", false),
+        check("double tap", false),
+        check("force shot in air", false, {}, "m4", 1),
+        check("force shot on ground", false),
+        check("extrapolation", true),
+        number("max fov", 1.0, 180.0, 180, "%.0f°"),
+        number("hit chance", 25, 100, 80, "%d%%"),
+        number("min damage", 5, 125, 101, "%d"),
+        check("hit chance override", false, {
+            number("value", 0, 100, 75, "%d%%"),
+        }, "space", 1),
+        check("min damage override", false, {
+            number("value", 0, 130, 11, "%d"),
+        }, "m5", 1),
+    } },
+    { name = "ragebot_extras", page = 0, mask = 63, column = 0, fields = {
+        check("force b-aim", false),
+        check("dynamic point scale", true),
+        check("debug multipoints", false),
+        number("point scale", 0.0, 100.0, 85, "%.0f%%"),
+        multi("hitboxes", { "head", "chest", "stomach", "arms", "legs", "paws" }, 63),
+    } },
+    { name = "ragebot_antiaim", page = 0, mask = 63, column = 1, fields = {
+        check("anti aim", true),
+        choice("pitch", { "none", "down", "up" }, 1),
+        choice("autoyaw", { "none", "crosshair", "distance", "health" }, 0),
+        check("compensate roll", true),
+        check("force back to targets", false, {}, "space", 1),
+        check("force left", false, {}, "Z", 0),
+        check("force right", false, {}, "C", 0),
+        check("hide onshot", true),
+        check("avoid backstab", true),
+        check("direction indicator", true, {
+            picker("color"),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 0.55, "%.2f"),
+        }),
+    } },
+    { name = "ragebot_otherbots", page = 0, mask = 63, column = 1, fields = {
+        check("zeusbot", true, {
+            number("max fov", 1, 180, 180, "%.0f°"),
+            check("drop after", true),
+        }),
+        check("knifebot", true, {
+            number("max fov", 1, 180, 180, "%.0f°"),
+        }),
+    } },
+    { name = "ragebot_peek", page = 0, mask = 63, column = 1, fields = {
+        check("quick peek", false, {
+            picker("base color"),
+            picker("retracting color"),
+        }, "V", 1),
+        check("duck peek", false, {}, "alt", 1),
+    } },
+
+    -- ------------------------------------------------------------------ legitbot
+    { name = "legitbot_master", page = 1, mask = 63, column = 0, fields = {
+        check("enabled", false),
+    } },
+    { name = "legitbot_aimbot", page = 1, mask = 63, column = 0, fields = {
+        check("aimbot", false, {}, "m5", 1),
+        number("fov", 0.5, 30.0, 5, "%.1f°"),
+        number("smooth", 0, 100, 5, "%d"),
+        multi("hitboxes", { "head", "chest", "stomach", "arms", "legs" }, 1),
+        check("visualize fov", true, {
+            picker("color"),
+        }),
+    } },
+    { name = "legitbot_rcs", page = 1, mask = 63, column = 0, fields = {
+        check("recoil control", true, {
+            number("min", 50, 150, 95, "%d%%"),
+            number("max", 50, 150, 105, "%d%%"),
+        }),
+        check("standalone rcs", false, {
+            number("strength", 0, 100, 100, "%d%%"),
+            number("min", 50, 150, 95, "%d%%"),
+            number("max", 50, 150, 105, "%d%%"),
+        }),
+    } },
+    { name = "legitbot_triggerbot", page = 1, mask = 63, column = 1, fields = {
+        check("triggerbot", false, {}, "m4", 1),
+        number("delay", 0, 250, 5, "%d ms"),
+        number("hitchance", 0, 100, 80, "%d%%"),
+        check("head only", false),
+        check("seeded", false),
+    } },
+    { name = "legitbot_other", page = 1, mask = 63, column = 1, fields = {
+        check("autowall", true, {
+            number("min damage", 1, 125, 101, "%d"),
+        }),
+    } },
+
+    -- ------------------------------------------------------------------ player
+    { name = "player_esp", page = 2, mask = 3, column = 0, fields = {
+        check("esp overlay", true),
+        check("bounding box", false, {
+            choice("style", { "full", "cornered" }, 0),
+            check("fill", false),
+            check("outline", false),
+            number("corner length", 2.0, 20.0, 10, "%.0f"),
+            picker("visible color"),
+            picker("occluded color"),
+        }),
+        check("skeleton", false, {
+            choice("mode", { "normal", "backtrack" }, 0),
+            number("thickness", 0.5, 4.0, 1.5, "%.1f"),
+            picker("visible color"),
+            picker("occluded color"),
+        }),
+        check("health bar", false, barOptions()),
+        check("ammo bar", false, barOptions()),
+        check("name", false, {
+            picker("color"),
+        }),
+        check("weapon", false, {
+            choice("display", { "text", "icon", "text + icon" }, 0),
+            picker("text color"),
+            picker("icon color"),
+        }),
+        check("info flags", false, {
+            multi("flags", { "money", "armor", "kit", "scoped", "defusing", "flashed", "ping", "distance" }, 0),
+            picker("money"),
+            picker("armor"),
+            picker("kit"),
+            picker("scoped"),
+            picker("defusing"),
+            picker("flashed"),
+            picker("distance"),
+        }),
+        check("oof arrows", false, {
+            check("glow", true),
+            number("width", 4.0, 40.0, 20, "%.0f"),
+            number("height", 4.0, 40.0, 15, "%.0f"),
+            number("radius x", 50.0, 600.0, 200, "%.0f"),
+            number("radius y", 50.0, 600.0, 200, "%.0f"),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+            picker("visible color"),
+            picker("occluded color"),
+        }),
+    } },
+    { name = "player_glow", page = 2, mask = 3, column = 0, fields = {
+        check("glow", true, { picker("color") }),
+        check("ragdoll glow", false, { picker("color") }),
+    } },
+    { name = "local_chams_glow", page = 2, mask = 4, column = 0, fields = {
+        check("chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        check("overlay layer", false, { material(), picker("color") }),
+        sep(),
+        check("lower opacity", true, {
+            number("opacity", 0.0, 1.0, 0.5, "%.2f"),
+            check("only when scoped", true),
+        }),
+        sep(),
+        check("ragdoll chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        sep(),
+        check("glow", true, { picker("color") }),
+        check("ragdoll glow", false, { picker("color") }),
+    } },
+    { name = "player_chams", page = 2, mask = 3, column = 1, fields = {
+        check("chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        check("overlay layer", false, { material(), picker("color") }),
+        sep(),
+        check("ragdoll chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        sep(),
+        check("backtrack chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        check("onshot chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        number("fade", 0.1, 5.0, 0.8, "%.0f"),
+    } },
+    { name = "viewmodel", page = 2, mask = 4, column = 1, fields = {
+        check("weapon chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        check("overlay layer", false, { material(), picker("color") }),
+        sep(),
+        check("arms chams", false),
+        check("primary layer", false, { material(), picker("color") }),
+        check("secondary layer", false, { material(), picker("color") }),
+        check("overlay layer", false, { material(), picker("color") }),
+    } },
+
+    -- ------------------------------------------------------------------ world
+    { name = "esp_items", page = 3, mask = 1, column = 0, fields = {
+        choice("group", { "pistol", "smg", "rifle", "shotgun", "sniper", "utility" }, 0),
+        sep(),
+        check("item esp", false, {
+            choice("display", { "text", "icon", "text + icon" }, 0),
+            number("max dist", 1.0, 200.0, 50, "%.0fm"),
+            picker("text color"),
+            picker("icon color"),
+        }),
+        check("item chams", false, {
+            check("primary", false, { material(), picker("color") }),
+            check("secondary", false, { material(), picker("color") }),
+        }),
+        check("item glow", false, { picker("color") }),
+    } },
+    { name = "esp_projectiles", page = 3, mask = 1, column = 1, fields = {
+        choice("group", { "he grenade", "flashbang", "smoke", "molotov", "decoy", "inferno" }, 0),
+        sep(),
+        check("projectile esp", true, {
+            choice("display", { "text", "icon", "text + icon" }, 0),
+            number("max dist", 1.0, 200.0, 50, "%.0fm"),
+            picker("text color"),
+            picker("icon color"),
+            picker("fill color"),
+            picker("outline color"),
+            number("outline thickness", 0.5, 5.0, 1.5, "%.1f"),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+        }),
+        check("landing indicator", true, {
+            picker("arc color"),
+            picker("icon color"),
+            picker("background"),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+        }),
+    } },
+    { name = "esp_other", page = 3, mask = 1, column = 1, fields = {
+        check("bomb timer", true),
+        check("spectator list", true),
+    } },
+    { name = "world_scene_left", page = 3, mask = 2, column = 0, fields = {
+        check("skybox material", true, {
+            number("skybox id", 0, 60, 60, "%d"),
+        }),
+        check("skybox color", true, {
+            picker("sky color"),
+            picker("cloud color"),
+            picker("sun color"),
+        }),
+        check("world color", true, { picker("color") }),
+        check("lighting", true, {
+            number("intensity", 0.0, 2.0, 0.85, "%.2f"),
+            picker("color"),
+        }),
+        check("bloom", true, {
+            number("value", 0.0, 2.0, 2, "%.2f"),
+        }),
+        check("gamma", true, {
+            number("value", 0.5, 5.0, 2.2, "%.1f"),
+        }),
+    } },
+    { name = "world_scene_right", page = 3, mask = 2, column = 1, fields = {
+        check("depth of field", true, {
+            number("near blurry", 0.0, 50.0, 0, "%.0f"),
+            number("near crisp", 0.0, 100.0, 5, "%.0f"),
+            number("far crisp", 100.0, 2000.0, 600, "%.0f"),
+            number("far blurry", 200.0, 5000.0, 1400, "%.0f"),
+        }),
+        check("ambient", true, {
+            number("intensity", 0.0, 3.0, 1.1, "%.1f"),
+            picker("color"),
+        }),
+    } },
+    { name = "world_weather", page = 3, mask = 4, column = 0, fields = {
+        check("weather", true, {
+            choice("type", { "snow", "rain", "stars" }, 0),
+            picker("color"),
+        }),
+        check("fog", true, {
+            number("density", 0.0, 1.0, 0.5, "%.2f"),
+            number("anisotropy", 0.0, 1.0, 0.5, "%.2f"),
+            number("draw distance", 500.0, 20000.0, 8000, "%.0f"),
+            picker("color"),
+        }),
+        check("wetness", true, {
+            number("density", 0.0, 5.0, 1.8, "%.1f"),
+            number("speed", 0.0, 3.0, 0.8, "%.1f"),
+        }),
+        check("wind", true, {
+            number("strength", 0.0, 5.0, 3, "%.1f"),
+            number("frequency", 0.0, 10.0, 4.5, "%.1f"),
+        }),
+    } },
+
+    -- ------------------------------------------------------------------ misc
+    { name = "misc_impacts", page = 5, mask = 1, column = 0, fields = {
+        check("hit logs", true, {
+            number("duration", 0.5, 10.0, 3.5, "%.1fs"),
+        }),
+        check("console logs", true),
+        check("chat logs", false),
+        check("miss logs", true, {
+            number("duration", 0.5, 10.0, 4.5, "%.1fs"),
+        }),
+        check("hit sound", true, {
+            choice("type", SOUND_TYPES, 0),
+            number("volume", 1.0, 100.0, 25, "%.0f%%"),
+            edit("file"),
+        }),
+        check("hit marker", true, {
+            choice("type", { "classic", "damage", "both" }, 0),
+            number("duration", 0.1, 5.0, 2.5, "%.1fs"),
+            picker("color"),
+        }),
+        check("hit effect", true, {
+            picker("color"),
+            number("duration", 0.1, 5.0, 0.75, "%.1fs"),
+            number("strength", 1.0, 100.0, 60, "%.0f%%"),
+        }),
+        check("death sound", true, {
+            choice("type", SOUND_TYPES, 0),
+            number("volume", 1.0, 100.0, 20, "%.0f%%"),
+            edit("file"),
+        }),
+        check("death effect", true, { picker("color") }),
+        check("scoreboard weapons", false, { picker("color") }),
+        check("bullet impacts", true, {
+            choice("type", { "overlay", "sparks", "both" }, 0),
+            number("duration", 0.1, 5.0, 2.5, "%.1fs"),
+            picker("fill"),
+            picker("edge"),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+            picker("spark"),
+        }),
+        check("bullet tracers", false, {
+            number("duration", 0.1, 5.0, 0.5, "%.1fs"),
+            picker("color"),
+        }),
+    } },
+    { name = "misc_visuals", page = 5, mask = 1, column = 0, fields = {
+        check("projectile trajectory", true, {
+            check("straight throw", true),
+            picker("held color"),
+            picker("thrown color"),
+            picker("will damage held color"),
+            picker("will damage thrown color"),
+        }),
+        check("dynamic light", false, {
+            picker("color"),
+            number("radius", 50.0, 15000.0, 300, "%.0f"),
+            number("z offset", 0.0, 100.0, 2, "%.0f"),
+        }),
+        check("penetration crosshair", false, {
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+            picker("can penetrate"),
+            picker("can pen outline"),
+            picker("blocked"),
+            picker("blocked outline"),
+        }),
+    } },
+    { name = "misc_movement", page = 5, mask = 1, column = 1, fields = {
+        check("bhop", true),
+        check("airstrafe", true, {
+            check("fully directional", true),
+        }),
+        check("test strafer", false),
+        check("jumpbug", true),
+        check("fastladder", true),
+        check("edgejump", false, {}, "E", 1),
+        check("edgestop", false, {}, "N", 1),
+        check("edgebug", false, {
+            choice("mode", {
+                "0: loose", "1: edge trace (default)", "2: no jump held", "3: min speed", "4: strict vz",
+            }, 1),
+            number("passes", 1, 5, 1, "%d"),
+            check("jump steps", false),
+        }),
+        check("slowwalk", false, {
+            number("speed", 1.0, 100.0, 33, "%.2fs"),
+        }, "P", 1),
+    } },
+    { name = "misc_other", page = 5, mask = 1, column = 1, fields = {
+        check("reveal radar", true),
+        check("preserve killfeed", true),
+        check("disable game logs", true),
+        check("get praised by a femboy in chat", true),
+        check("auto buy", true, {
+            choice("primary", { "none", "rifle", "scoped rifle", "scout", "awp", "auto sniper" }, 0),
+            choice("secondary", { "none", "dual elites", "five-seven/tec-9", "deagle", "revolver" }, 0),
+            check("armor", true),
+            check("defuser", true),
+            check("taser", true),
+            multi("grenades", { "molotov", "he grenade", "smoke", "flashbang", "decoy" }, 0),
+        }),
+        check("name changer", false, {
+            choice("mode", { "clantag", "override name" }, 0),
+            choice("animation", { "typewriter", "none" }, 0),
+            number("speed", 0.05, 1.0, 0.25, "%.2fs"),
+            edit("text"),
+        }),
+        check("watermark", true, {
+            check("fps", true),
+            check("ping", true),
+            check("time", true),
+            check("user", true),
+            check("map", true),
+            check("tick rate", true),
+            check("velocity", true),
+        }),
+    } },
+    { name = "misc_removals", page = 5, mask = 2, column = 0, fields = {
+        check("remove crosshair", true),
+        check("remove scope", true),
+        check("remove overhead", true),
+        check("remove legs", true),
+        check("remove recoil", true),
+        check("remove skybox fog", true),
+        check("remove 3d skybox", true),
+        check("remove decals", true),
+        check("remove smoke", true),
+        number("flash alpha", 0.0, 100.0, 25, "%.0f%%"),
+    } },
+    { name = "misc_camera", page = 5, mask = 4, column = 0, fields = {
+        check("custom fov", true, {
+            number("fov", 60.0, 150.0, 110, "%.0f"),
+            check("scoped fov override", false),
+            number("scoped fov", 10.0, 90.0, 40, "%.0f"),
+        }),
+        check("thirdperson", true, {
+            number("distance", 35.0, 200.0, 85, "%.0f"),
+            number("hull size", 0.0, 20.0, 12, "%.0f"),
+        }, "m3", 0),
+        check("aspect ratio", false, {
+            number("ratio", 1.0, 1.78, 1.333, "%.3f"),
+        }),
+    } },
+    { name = "misc_viewmodel", page = 5, mask = 4, column = 1, fields = {
+        check("viewmodel adjust", false, {
+            number("offset x", -10.0, 10.0, 0, "%.1f"),
+            number("offset y", -10.0, 10.0, 0, "%.1f"),
+            number("offset z", -10.0, 10.0, 0, "%.1f"),
+            number("fov", 54.0, 90.0, 68, "%.0f"),
+        }),
+    } },
+    { name = "misc_hud", page = 5, mask = 8, column = 0, fields = {
+        check("crosshair overlay", true, {
+            number("size", 0.5, 10.0, 1, "%.1f"),
+            number("outline", 0.0, 4.0, 1, "%.1f"),
+            picker("color"),
+            picker("outline color"),
+        }),
+        check("scope overlay", true, {
+            number("line length", 10.0, 500.0, 125, "%.0f"),
+            number("gap", 0.0, 50.0, 8, "%.0f"),
+            number("thickness", 0.5, 5.0, 0.5, "%.2f"),
+            number("anim speed", 1.0, 30.0, 10, "%.0f"),
+            picker("color"),
+            check("fade in", true),
+            sep(),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+        }),
+        check("velocity counter", false),
+        check("velocity chart", false, {
+            picker("color"),
+            number("bottom offset", 20.0, 200.0, 80, "%.0f"),
+            number("chart width", 120.0, 320.0, 200, "%.0f"),
+            number("chart height", 24.0, 80.0, 44, "%.0f"),
+        }),
+        check("keybinds", true),
+        check("blur", true),
+    } },
+    { name = "misc_hud_hat", page = 5, mask = 8, column = 1, fields = {
+        check("hat", false, {
+            choice("type", { "kasa", "bucket" }, 0),
+            picker("color"),
+            picker("secondary color"),
+            check("glow", true),
+            number("glow strength", 0.1, 1.0, 1, "%.2f"),
+        }),
+    } },
+}
+
+-- ============================================================================
+-- ids and value store
+-- ============================================================================
+
+local function fieldId(c, i, subtab, group)
+    local id = c.name .. "/" .. tostring(i)
+    local weapon = (c.name == "ragebot_aimbot" and i ~= 0 and i ~= 6)
+        or c.name == "ragebot_extras"
+        or (c.page == 1 and c.name ~= "legitbot_master")
+    if weapon or c.page == 2 then
+        id = id .. "@" .. tostring(subtab)
+    end
+    if (c.name == "esp_projectiles" or c.name == "esp_items") and i > 0 then
+        id = id .. "@" .. tostring(group)
+    end
+    return id
+end
+
+function fieldHeight(f)
+    local k = f.kind
+    if k == "sep" then return 1 end
+    if k == "number" then return 30 end
+    if k == "choice" or k == "multi" then return 38 end
+    if k == "edit" then return 38 end
+    return 16
+end
+
+local function newValue(initial, key, mode)
+    return {
+        n = initial or 0,
+        key = key or "",
+        mode = mode or 0,
+        color = { 0.678, 0.753, 1, 1 },
+        input = "",
+    }
+end
+
+local function initValue(f, id)
+    local v = values[id]
+    if not v then
+        v = newValue(f.initial, f.key, f.mode)
+        if id == "misc_hud/0/3" then
+            v.color = { 15 / 255, 15 / 255, 25 / 255, 200 / 255 }
+        end
+        values[id] = v
+    end
+    if f.lo and f.hi then
+        v.n = math.clamp(v.n, f.lo, f.hi)
+    end
+    return v
+end
+
+local function rawNumber(id, fallback)
+    local v = values[id]
+    if not v then return fallback or 0 end
+    return v.n
+end
+
+local function keyDownNow(key)
+    if not key or key == "" then return false end
+    if key == "alt" then
+        return UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt)
+    end
+    return downKeys[key] == true
+end
+
+local function acceptKeys()
+    return focusedBox == nil and state.listening == "" and activePopup == nil
+end
+
+local function checked(v)
+    if v.key and v.key ~= "" and (v.mode or 0) ~= 0 and acceptKeys() and keyDownNow(v.key) then
+        return v.mode == 1
+    end
+    return v.n ~= 0
+end
+
+local function valueOf(id, fallback)
+    local v = values[id]
+    if not v then return fallback end
+    if v.key and v.key ~= "" then
+        return checked(v) and 1 or 0
+    end
+    return v.n
+end
+
+local function colorOf(id)
+    local v = values[id]
+    if not v then
+        if id == "misc_hud/0/3" then return Color3.fromRGB(15, 15, 25) end
+        return rgb(173, 192, 255)
+    end
+    local c = v.color
+    return Color3.new(c[1], c[2], c[3])
+end
+
+local function colorAlphaOf(id, fallback)
+    local v = values[id]
+    if not v then return fallback or 1 end
+    return v.color[4] or 1
+end
+
+local function isHighlight(id)
+    if not state.target or state.target == "" then return false end
+    if now() >= state.highlightUntil then return false end
+    if id == state.target then return true end
+    return string.sub(id, 1, #state.target + 1) == state.target .. "@"
+end
+
+local function emitChange(id)
+    local cb = Velocity.onChange
+    if type(cb) == "function" then
+        pcall(cb, id, valueOf(id))
+    end
+end
+
+-- ============================================================================
+-- drag plumbing + binding plumbing
+-- ============================================================================
+
+local function beginDrag(onUpdate, onFinish)
+    dragUpdate, dragFinish, dragActive = onUpdate, onFinish, true
+end
+
+local function pointerX(input)
+    if input and input.UserInputType == Enum.UserInputType.Touch then
+        return input.Position.X
+    end
+    return UserInputService:GetMouseLocation().X
+end
+
+local sideMouse4 = nil
+local sideMouse5 = nil
+do
+    local ok4, v4 = pcall(function() return Enum.UserInputType.MouseButton4 end)
+    if ok4 then sideMouse4 = v4 end
+    local ok5, v5 = pcall(function() return Enum.UserInputType.MouseButton5 end)
+    if ok5 then sideMouse5 = v5 end
+end
+
+local function keyFromInput(input)
+    local ut = input.UserInputType
+    if ut == Enum.UserInputType.Keyboard then
+        local kc = input.KeyCode
+        if kc == Enum.KeyCode.Unknown then return nil end
+        local n = kc.Name
+        if n == "Space" then return "space" end
+        if n == "LeftAlt" or n == "RightAlt" then return "alt" end
+        return n
+    elseif ut == Enum.UserInputType.MouseButton3 then
+        return "m3"
+    elseif sideMouse4 and ut == sideMouse4 then
+        return "m4"
+    elseif sideMouse5 and ut == sideMouse5 then
+        return "m5"
+    end
+    return nil
+end
+
+local function keyDisplay(key)
+    if key == nil or key == "" then return "none" end
+    return tostring(key)
+end
+
+-- ============================================================================
+-- popup manager
+-- ============================================================================
+
+function closePopup()
+    if not activePopup then return end
+    local p = activePopup
+    activePopup = nil
+    state.listening = ""
+    if p.onClose then pcall(p.onClose) end
+    if p.frame then p.frame:Destroy() end
+    if p.blocker then p.blocker:Destroy() end
+    popupRegistry = {}
+end
+
+function placePopup(popupFrame, anchor, width, height)
+    local scale = windowScale > 0 and windowScale or 1
+    local ax, ay = anchor.AbsolutePosition.X, anchor.AbsolutePosition.Y
+    local ah = anchor.AbsoluteSize.Y
+    local wx, wy = window.AbsolutePosition.X, window.AbsolutePosition.Y
+    local lx = (ax - wx) / scale
+    local ly = (ay - wy) / scale
+    local lah = ah / scale
+    local px = math.clamp(lx, 4, W - width - 4)
+    local py = ly + lah + 4
+    if py + height > H - 4 then
+        py = ly - height - 4
+    end
+    py = math.clamp(py, 4, math.max(4, H - height - 4))
+    popupFrame.Size = UDim2.fromOffset(width, height)
+    popupFrame.Position = UDim2.fromOffset(math.floor(px), math.floor(py))
+end
+
+function openPopup(anchor, width, height, build, opts)
+    closePopup()
+    opts = opts or {}
+    local blocker = button(window, 0, 0, W, H)
+    blocker.ZIndex = 90
+    blocker.Activated:Connect(function() closePopup() end)
+    local popupFrame = rect(window, 0, 0, width, height, C.popup, 0, 8)
+    popupFrame.ZIndex = 91
+    -- transparent sink so clicks on popup padding do not reach the blocker
+    local catcher = button(popupFrame, 0, 0, width, height)
+    catcher.ZIndex = 0
+    local st = Instance.new("UIStroke")
+    st.Color = C.accent
+    st.Transparency = 0.8
+    st.Thickness = 1
+    st.Parent = popupFrame
+    local popup = {
+        frame = popupFrame, blocker = blocker, anchor = anchor,
+        width = width, height = height, id = opts.id, onClose = opts.onClose,
+    }
+    activePopup = popup
+    placePopup(popupFrame, anchor, width, height)
+    if build then build(popupFrame, function() closePopup() end, popup) end
+    return popup
+end
+
+function refreshAll()
+    for _, fn in ipairs(panelRegistry) do pcall(fn) end
+    for _, fn in ipairs(popupRegistry) do pcall(fn) end
+end
+
+-- ============================================================================
+-- popups: bind, number edit, choice list, color picker, check options
+-- ============================================================================
+
+local BIND_W, BIND_H = 190, 132
+
+function openBindPopup(v, anchor, id)
+    state.listening = ""
+    openPopup(anchor, BIND_W, BIND_H, function(frame, close, popup)
+        local function render()
+            for _, ch in ipairs(frame:GetChildren()) do ch:Destroy() end
+            local pad = 8
+            local y = pad
+            if state.listening == id then
+                textLabel(frame, "press a key / esc to clear", pad, y, BIND_W - 16, 24, C.dim, 12)
+                y = y + 28
+            else
+                local b = button(frame, pad, y, 140, 24)
+                b.BackgroundColor3 = C.card
+                b.BackgroundTransparency = 0
+                corner(b, 5)
+                textLabel(b, keyDisplay(v.key), 0, 0, 140, 24, C.text, TEXT, Enum.TextXAlignment.Center)
+                b.Activated:Connect(function()
+                    state.listening = id
+                    render()
+                end)
+                y = y + 28
+            end
+            local modes = { "toggle", "hold on", "hold off" }
+            for i = 1, 3 do
+                local sel = (v.mode or 0) == i - 1
+                local b = button(frame, pad, y, BIND_W - 16, 22)
+                if sel then
+                    b.BackgroundColor3 = C.accent
+                    b.BackgroundTransparency = A(42)
+                    corner(b, 4)
+                end
+                textLabel(b, modes[i], 8, 0, BIND_W - 32, 22, sel and C.accent or C.text, TEXT)
+                b.Activated:Connect(function()
+                    v.mode = i - 1
+                    refreshAll()
+                    render()
+                    emitChange(id)
+                end)
+                y = y + 22
+            end
+            local clr = button(frame, pad, y, BIND_W - 16, 22)
+            textLabel(clr, "clear", 8, 0, BIND_W - 32, 22, C.text, TEXT)
+            clr.Activated:Connect(function()
+                v.key = ""
+                state.listening = ""
+                refreshAll()
+                render()
+                emitChange(id)
+            end)
+        end
+        render()
+        popup.render = render
+    end, { id = id })
+end
+
+function openNumberPopup(f, id, v, anchor, integer, onChange)
+    local boxRef
+    local applyRef = nil
+    openPopup(anchor, 150, 44, function(frame, close)
+        local box = Instance.new("TextBox")
+        box.BackgroundColor3 = C.input
+        box.BorderSizePixel = 0
+        box.Position = UDim2.fromOffset(10, 8)
+        box.Size = UDim2.fromOffset(130, 28)
+        box.Font = FONT
+        box.TextSize = TEXT
+        box.TextColor3 = C.text
+        box.ClearTextOnFocus = false
+        box.Text = integer and tostring(math.floor(v.n + 0.5)) or string.format("%.3f", v.n)
+        box.ZIndex = 3
+        box.Parent = frame
+        corner(box, 5)
+        boxRef = box
+        local done = false
+        local function apply()
+            if done then return end
+            done = true
+            local n = tonumber(box.Text)
+            if n ~= nil and n == n and n ~= math.huge and n ~= -math.huge then
+                if integer then n = math.floor(n + 0.5) end
+                v.n = math.clamp(n, f.lo, f.hi)
+            end
+            if onChange then onChange() end
+            emitChange(id)
+        end
+        applyRef = apply
+        box.FocusLost:Connect(function()
+            apply()
+            close()
+        end)
+        focusedBox = box
+        task.defer(function()
+            if box.Parent then
+                box:CaptureFocus()
+                box.CursorPosition = #box.Text + 1
+            end
+        end)
+    end, {
+        id = id,
+        onClose = function()
+            if applyRef then applyRef() end
+            if boxRef and focusedBox == boxRef then focusedBox = nil end
+        end,
+    })
+end
+
+function openChoicePopup(f, id, v, anchor, isMulti, onChange, onChanged)
+    local n = #f.options
+    local rowH = 22
+    local contentH = n * rowH + 8
+    local height = math.min(contentH, 224)
+    openPopup(anchor, 220, height, function(frame, close)
+        local scroll = Instance.new("ScrollingFrame")
+        scroll.BackgroundTransparency = 1
+        scroll.BorderSizePixel = 0
+        scroll.Size = UDim2.fromScale(1, 1)
+        scroll.CanvasSize = UDim2.fromOffset(0, contentH)
+        scroll.ScrollBarThickness = 3
+        scroll.ScrollBarImageColor3 = C.accent
+        scroll.ScrollBarImageTransparency = 0.55
+        scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+        scroll.Active = true
+        scroll.ZIndex = 2
+        scroll.Parent = frame
+        local items = {}
+        local function isSelected(i)
+            if isMulti then
+                return bit32.band(math.floor(v.n), bit32.lshift(1, i - 1)) ~= 0
+            end
+            return math.floor(v.n) == (i - 1)
+        end
+        local function paint()
+            for i, it in ipairs(items) do
+                local sel = isSelected(i)
+                it.bg.BackgroundTransparency = sel and A(42) or 1
+                it.lbl.TextColor3 = sel and C.accent or C.text
+            end
+        end
+        for i, opt in ipairs(f.options) do
+            local b = button(scroll, 4, 4 + (i - 1) * rowH, 208, rowH)
+            local bg = rect(b, 0, 0, 208, rowH, C.accent, 1, 4)
+            local l = textLabel(b, opt, 8, 0, 192, rowH, C.text, TEXT)
+            items[i] = { bg = bg, lbl = l }
+            b.Activated:Connect(function()
+                if isMulti then
+                    v.n = bit32.bxor(math.floor(v.n), bit32.lshift(1, i - 1))
+                else
+                    v.n = i - 1
+                end
+                if onChange then onChange() end
+                emitChange(id)
+                refreshAll()
+                if isMulti then
+                    paint()
+                else
+                    close()
+                end
+                if onChanged then onChanged() end
+            end)
+        end
+        paint()
+    end, { id = id })
+end
+
+function openColorPopup(v, anchor, id, onChange)
+    local WIDTH, HEIGHT = 220, 208
+    local sqW, sqH = 200, 120
+    local c = v.color
+    local h, s, val = Color3.toHSV(Color3.new(c[1], c[2], c[3]))
+    local a = math.clamp(c[4] or 1, 0, 1)
+    openPopup(anchor, WIDTH, HEIGHT, function(frame, close)
+        local base = rect(frame, 10, 10, sqW, sqH, Color3.fromHSV(h, 1, 1), 0, 4)
+        local white = rect(base, 0, 0, sqW, sqH, Color3.new(1, 1, 1), 0, 4)
+        local gw = Instance.new("UIGradient")
+        gw.Rotation = 0
+        gw.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        gw.Parent = white
+        local black = rect(base, 0, 0, sqW, sqH, Color3.new(0, 0, 0), 0, 4)
+        local gb = Instance.new("UIGradient")
+        gb.Rotation = 90
+        gb.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 1),
+            NumberSequenceKeypoint.new(1, 0),
+        })
+        gb.Parent = black
+        local cursor = Instance.new("Frame")
+        cursor.AnchorPoint = Vector2.new(0.5, 0.5)
+        cursor.Size = UDim2.fromOffset(10, 10)
+        cursor.BackgroundTransparency = 1
+        cursor.BorderSizePixel = 0
+        cursor.ZIndex = 5
+        cursor.Parent = base
+        local cs = Instance.new("UIStroke")
+        cs.Color = Color3.new(1, 1, 1)
+        cs.Thickness = 2
+        cs.Parent = cursor
+        local cc = Instance.new("UICorner")
+        cc.CornerRadius = UDim.new(1, 0)
+        cc.Parent = cursor
+        local hitSq = button(base, 0, 0, sqW, sqH)
+        hitSq.ZIndex = 6
+
+        local hueBar = rect(frame, 10, 140, 200, 14, Color3.new(1, 1, 1), 0, 3)
+        local gh = Instance.new("UIGradient")
+        gh.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0 / 6, Color3.fromHSV(0 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(1 / 6, Color3.fromHSV(1 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(2 / 6, Color3.fromHSV(2 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(3 / 6, Color3.fromHSV(3 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(4 / 6, Color3.fromHSV(4 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(5 / 6, Color3.fromHSV(5 / 6, 1, 1)),
+            ColorSequenceKeypoint.new(6 / 6, Color3.fromHSV(0 / 6, 1, 1)),
+        })
+        gh.Parent = hueBar
+        local hueMark = rect(frame, 8, 140, 4, 14, Color3.new(1, 1, 1), 0, 2)
+        hueMark.ZIndex = 5
+        local hitHue = button(frame, 10, 140, 200, 14)
+        hitHue.ZIndex = 6
+
+        local alphaBg = rect(frame, 10, 164, 200, 14, C.card, 0, 3)
+        local alphaBar = rect(alphaBg, 0, 0, 200, 14, Color3.new(1, 1, 1), 0, 3)
+        local ga = Instance.new("UIGradient")
+        ga.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        ga.Parent = alphaBar
+        local alphaMark = rect(frame, 8, 164, 4, 14, Color3.new(1, 1, 1), 0, 2)
+        alphaMark.ZIndex = 5
+        local hitAlpha = button(frame, 10, 164, 200, 14)
+        hitAlpha.ZIndex = 6
+
+        local info = textLabel(frame, "", 10, 184, 200, 16, C.text, 12, Enum.TextXAlignment.Left)
+        info.ZIndex = 3
+
+        local function sync()
+            local col = Color3.fromHSV(h, s, val)
+            base.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+            cursor.Position = UDim2.fromOffset(s * sqW, (1 - val) * sqH)
+            hueMark.Position = UDim2.fromOffset(10 + h * 200 - 2, 140)
+            alphaBar.BackgroundColor3 = col
+            alphaMark.Position = UDim2.fromOffset(10 + a * 200 - 2, 164)
+            v.color[1], v.color[2], v.color[3], v.color[4] = col.R, col.G, col.B, a
+            info.Text = string.format(
+                "%d  %d  %d  %d",
+                math.floor(col.R * 255 + 0.5),
+                math.floor(col.G * 255 + 0.5),
+                math.floor(col.B * 255 + 0.5),
+                math.floor(a * 255 + 0.5)
+            )
+            if onChange then onChange() end
+            emitChange(id)
+        end
+
+        hitSq.InputBegan:Connect(function(input)
+            local ut = input.UserInputType
+            if ut ~= Enum.UserInputType.MouseButton1 and ut ~= Enum.UserInputType.Touch then return end
+            local s0, v0, ax, ay = s, val, 0, 0
+            beginDrag(function(inp)
+                local d = inp.Delta
+                ax = ax + (d and d.X or 0)
+                ay = ay + (d and d.Y or 0)
+                s = math.clamp(s0 + ax / sqW, 0, 1)
+                val = math.clamp(v0 - ay / sqH, 0, 1)
+                sync()
+            end)
+        end)
+        hitHue.InputBegan:Connect(function(input)
+            local ut = input.UserInputType
+            if ut ~= Enum.UserInputType.MouseButton1 and ut ~= Enum.UserInputType.Touch then return end
+            local h0, ax = h, 0
+            beginDrag(function(inp)
+                local d = inp.Delta
+                ax = ax + (d and d.X or 0)
+                h = (h0 + ax / 200) % 1
+                if h < 0 then h = h + 1 end
+                sync()
+            end)
+        end)
+        hitAlpha.InputBegan:Connect(function(input)
+            local ut = input.UserInputType
+            if ut ~= Enum.UserInputType.MouseButton1 and ut ~= Enum.UserInputType.Touch then return end
+            local a0, ax = a, 0
+            beginDrag(function(inp)
+                local d = inp.Delta
+                ax = ax + (d and d.X or 0)
+                a = math.clamp(a0 + ax / 200, 0, 1)
+                sync()
+            end)
+        end)
+        sync()
+    end, { id = id })
+end
+
+function openOptionsPopup(f, id, anchorRow, group, labelText, onClose)
+    local popupRef
+    local function childVisible(child, k0)
+        if labelText == "projectile esp" and k0 >= 4 then return false end
+        if labelText == "inferno esp" and k0 < 4 then return false end
+        if child.label == "file" and rawNumber(id .. "/0", 0) ~= 9 then return false end
+        if labelText == "bullet impacts" then
+            local t = rawNumber(id .. "/0", 0)
+            if t == 1 and k0 >= 2 and k0 < 6 then return false end
+            if t == 0 and k0 == 6 then return false end
+            if k0 == 5 and rawNumber(id .. "/4", 0) == 0 then return false end
+        end
+        return true
+    end
+    local function visibleChildren()
+        local list = {}
+        for k, child in ipairs(f.popup) do
+            local k0 = k - 1
+            if childVisible(child, k0) then
+                list[#list + 1] = { field = child, id = id .. "/" .. k0 }
+            end
+        end
+        return list
+    end
+    local function rebuild()
+        local p = activePopup
+        if not p or p ~= popupRef then return end
+        for _, ch in ipairs(p.frame:GetChildren()) do
+            if ch:IsA("ScrollingFrame") then ch:Destroy() end
+        end
+        local list = visibleChildren()
+        local total = 2 * 10 - 8
+        for _, item in ipairs(list) do
+            total = total + fieldHeight(item.field) + 8
+        end
+        local height = math.min(total, 395)
+        placePopup(p.frame, anchorRow, 238, height)
+        p.height = height
+        local scroll = Instance.new("ScrollingFrame")
+        scroll.BackgroundTransparency = 1
+        scroll.BorderSizePixel = 0
+        scroll.Size = UDim2.fromScale(1, 1)
+        scroll.CanvasSize = UDim2.fromOffset(0, total)
+        scroll.ScrollBarThickness = 3
+        scroll.ScrollBarImageColor3 = C.accent
+        scroll.ScrollBarImageTransparency = 0.55
+        scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+        scroll.Active = true
+        scroll.ZIndex = 2
+        scroll.Parent = p.frame
+        local registry = {}
+        popupRegistry = registry
+        local ctx = {
+            group = group or 0,
+            registry = registry,
+        }
+        ctx.onChanged = function()
+            refreshAll()
+            if activePopup == p then rebuild() end
+        end
+        local y = 10
+        local w = 238 - 20 - 6
+        for _, item in ipairs(list) do
+            local h = buildWidget(scroll, item.field, item.id, 10, y, w, ctx)
+            y = y + h + 8
+        end
+    end
+    popupRef = openPopup(anchorRow, 238, 120, function(popupFrame, close, popup)
+        popupRef = popup
+        rebuild()
+    end, { id = id, onClose = onClose })
+end
+
+-- ============================================================================
+-- widgets
+-- ============================================================================
+
+local function fmtNumber(f, n)
+    local integer = f.fmt:find("%%d") ~= nil
+    local x = integer and math.floor(n + 0.5) or n
+    local ok, s = pcall(string.format, f.fmt, x)
+    if not ok then
+        if integer then s = tostring(math.floor(x)) else s = string.format("%.2f", x) end
+    end
+    return s
+end
+
+local function widgetCheck(parent, f, id, x, y, w, ctx)
+    local v = initValue(f, id)
+    local reg = ctx.registry
+    if ctx.scroll then widgetPositions[id] = { scroll = ctx.scroll, y = y } end
+    local row = rect(parent, x, y, w, 16, C.dark, 1, 0)
+    local hi = rect(row, -4, -3, w + 8, 22, C.accent, 1, 6)
+    hi.ZIndex = 0
+    local boxBase = rect(row, 0, 0, 16, 16, C.checkbox, 0, 4)
+    boxBase.ZIndex = 1
+    local boxFill = rect(row, 0, 0, 16, 16, C.accent, 0, 4)
+    boxFill.BackgroundTransparency = 1
+    boxFill.ZIndex = 2
+
+    local displayLabel = f.label
+    if ctx.group == 5 and displayLabel == "projectile esp" then displayLabel = "inferno esp" end
+    if ctx.group == 5 and displayLabel == "landing indicator" then displayLabel = "indicator" end
+    local tw = textWidth(displayLabel, TEXT)
+    local lbl = textLabel(row, displayLabel, 24, 0, math.max(0, w - 24), 16, C.dim, TEXT)
+    lbl.ZIndex = 2
+
+    local hasPopup = f.popup and #f.popup > 0
+    local hitW = math.min(w - (hasPopup and 24 or 0), tw + 24)
+    local hit = button(row, 0, 0, math.max(1, hitW), 16)
+    hit.ZIndex = 4
+
+    local badge, badgeLbl = nil, nil
+    local function updateBadge()
+        local key = v.key or ""
+        if key ~= "" then
+            local kw = textWidth(key, TEXT) + 8
+            if tw + kw + 50 < w then
+                if not badge then
+                    badge = Instance.new("TextButton")
+                    badge.AutoButtonColor = false
+                    badge.Text = ""
+                    badge.BorderSizePixel = 0
+                    badge.BackgroundColor3 = C.card
+                    badge.BackgroundTransparency = 0
+                    badge.Size = UDim2.fromOffset(kw, 16)
+                    badge.Position = UDim2.fromOffset(24 + tw + 4, 0)
+                    badge.ZIndex = 5
+                    corner(badge, 4)
+                    badge.Parent = row
+                    badgeLbl = textLabel(badge, key, 0, 0, kw, 16, C.dim, TEXT, Enum.TextXAlignment.Center)
+                    badgeLbl.ZIndex = 2
+                    badge.Activated:Connect(function()
+                        if activePopup and activePopup.id == id then
+                            closePopup()
+                            return
+                        end
+                        openBindPopup(v, badge, id)
+                    end)
+                end
+                badge.Size = UDim2.fromOffset(kw, 16)
+                badge.Visible = true
+                badgeLbl.Text = key
+            elseif badge then
+                badge.Visible = false
+            end
+        elseif badge then
+            badge.Visible = false
+        end
+    end
+
+    hit.MouseEnter:Connect(function()
+        hoveredBind = { v = v, anchor = row, id = id }
+    end)
+    hit.MouseLeave:Connect(function()
+        if hoveredBind and hoveredBind.v == v then hoveredBind = nil end
+    end)
+    hit.Activated:Connect(function()
+        v.n = (v.n ~= 0) and 0 or 1
+        emitChange(id)
+        refreshAll()
+        if ctx.onChanged then ctx.onChanged() end
+        if id == "legitbot_master/0" and state.page == 1 then
+            renderWindow()
+        end
+    end)
+
+    if hasPopup then
+        local dots = button(row, w - 18, 0, 18, 16)
+        dots.ZIndex = 5
+        local dotParts = {}
+        for j = 0, 2 do
+            dotParts[#dotParts + 1] = circle(dots, 2 + j * 7, 8, 3.2, C.dim, 0, 2)
+        end
+        local dotsHover = false
+        local function paintDots()
+            local open = activePopup ~= nil and activePopup.id == id
+            local col = (dotsHover or open) and C.accent or C.dim
+            for _, d in ipairs(dotParts) do d.BackgroundColor3 = col end
+        end
+        dots.MouseEnter:Connect(function() dotsHover = true; paintDots() end)
+        dots.MouseLeave:Connect(function() dotsHover = false; paintDots() end)
+        dots.Activated:Connect(function()
+            if activePopup and activePopup.id == id then
+                closePopup()
+                paintDots()
+                return
+            end
+            openOptionsPopup(f, id, row, ctx.group or 0, displayLabel, paintDots)
+            paintDots()
+        end)
+    end
+
+    animChecks[#animChecks + 1] = {
+        v = v, fill = boxFill, lbl = lbl, id = id,
+        getHover = function()
+            return hoveredBind ~= nil and hoveredBind.v == v
+        end,
+        t = checked(v) and 1 or 0,
+    }
+    animHighlights[#animHighlights + 1] = { id = id, hi = hi, maxA = 65 }
+    updateBadge()
+    reg[#reg + 1] = updateBadge
+    return 16
+end
+
+local function widgetNumber(parent, f, id, x, y, w, ctx)
+    local v = initValue(f, id)
+    local reg = ctx.registry
+    if ctx.scroll then widgetPositions[id] = { scroll = ctx.scroll, y = y } end
+    local row = rect(parent, x, y, w, 30, C.dark, 1, 0)
+    local hi = rect(row, -4, -3, w + 8, 22, C.accent, 1, 6)
+    hi.ZIndex = 0
+    local integer = f.fmt:find("%%d") ~= nil
+    local lbl = textLabel(row, f.label, 0, 0, math.max(1, w - 70), 16, C.text, TEXT)
+    lbl.ZIndex = 2
+    local valLbl = textLabel(row, "", w - 90, 0, 90, 16, C.accent, TEXT, Enum.TextXAlignment.Right)
+    valLbl.ZIndex = 2
+    local valBtn = button(row, 0, 0, w, 16)
+    valBtn.ZIndex = 4
+    local track = rect(row, 0, 20, w, 7, C.card, 0, 4)
+    track.ZIndex = 1
+    local fill = rect(row, 0, 20, 4, 7, C.accent, 0, 4)
+    fill.ZIndex = 1
+    local slider = button(row, 0, 18, w, 12)
+    slider.ZIndex = 4
+
+    local function update()
+        valLbl.Text = fmtNumber(f, v.n)
+        local ratio = math.clamp((v.n - f.lo) / (f.hi - f.lo), 0, 1)
+        fill.Size = UDim2.fromOffset(math.max(4, w * ratio), 7)
+    end
+
+    valBtn.MouseEnter:Connect(function() valLbl.TextColor3 = C.text end)
+    valBtn.MouseLeave:Connect(function() valLbl.TextColor3 = C.accent end)
+    valBtn.Activated:Connect(function()
+        if activePopup and activePopup.id == id then
+            closePopup()
+            return
+        end
+        openNumberPopup(f, id, v, row, integer, update)
+    end)
+
+    local function setFromX(mx)
+        local ratio = math.clamp((mx - slider.AbsolutePosition.X) / math.max(1, slider.AbsoluteSize.X), 0, 1)
+        local nv = f.lo + ratio * (f.hi - f.lo)
+        if integer then nv = math.floor(nv + 0.5) end
+        v.n = math.clamp(nv, f.lo, f.hi)
+        update()
+        emitChange(id)
+    end
+
+    slider.InputBegan:Connect(function(input)
+        local ut = input.UserInputType
+        if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
+            setFromX(pointerX(input))
+            beginDrag(function(inp) setFromX(pointerX(inp)) end)
+        end
+    end)
+
+    update()
+    reg[#reg + 1] = update
+    animHighlights[#animHighlights + 1] = { id = id, hi = hi, maxA = 65 }
+    return 30
+end
+
+local function widgetChoice(parent, f, id, x, y, w, ctx)
+    local v = initValue(f, id)
+    local reg = ctx.registry
+    if ctx.scroll then widgetPositions[id] = { scroll = ctx.scroll, y = y } end
+    local isMulti = f.kind == "multi"
+    local row = rect(parent, x, y, w, 38, C.dark, 1, 0)
+    local hi = rect(row, -4, -3, w + 8, 22, C.accent, 1, 6)
+    hi.ZIndex = 0
+    local lbl = textLabel(row, f.label, 0, 0, w, 16, C.text, TEXT)
+    lbl.ZIndex = 2
+    local combo = button(row, 0, 18, w, 20)
+    combo.BackgroundColor3 = C.card
+    combo.BackgroundTransparency = 0
+    combo.ZIndex = 3
+    corner(combo, 5)
+    local prevLbl = textLabel(combo, "", 7, 0, math.max(1, w - 24), 20, C.text, TEXT)
+    prevLbl.ZIndex = 2
+    lineBox(combo, w - 15, 8, w - 12, 11, 1.5, C.dim, 0, 2)
+    lineBox(combo, w - 12, 11, w - 9, 8, 1.5, C.dim, 0, 2)
+
+    local function preview()
+        if isMulti then
+            local parts = {}
+            for i, opt in ipairs(f.options) do
+                if bit32.band(math.floor(v.n), bit32.lshift(1, i - 1)) ~= 0 then
+                    parts[#parts + 1] = opt
+                end
+            end
+            if #parts == 0 then return "none" end
+            return table.concat(parts, ", ")
+        end
+        return f.options[math.floor(v.n) + 1] or ""
+    end
+    local function update()
+        prevLbl.Text = preview()
+    end
+    combo.MouseEnter:Connect(function() combo.BackgroundColor3 = C.hoverCard end)
+    combo.MouseLeave:Connect(function() combo.BackgroundColor3 = C.card end)
+    combo.Activated:Connect(function()
+        if activePopup and activePopup.id == id then
+            closePopup()
+            return
+        end
+        openChoicePopup(f, id, v, combo, isMulti, update, ctx.onChanged)
+    end)
+    update()
+    reg[#reg + 1] = update
+    animHighlights[#animHighlights + 1] = { id = id, hi = hi, maxA = 65 }
+    return 38
+end
+
+local function widgetPicker(parent, f, id, x, y, w, ctx)
+    local v = initValue(f, id)
+    local reg = ctx.registry
+    if ctx.scroll then widgetPositions[id] = { scroll = ctx.scroll, y = y } end
+    local row = rect(parent, x, y, w, 16, C.dark, 1, 0)
+    local hi = rect(row, -4, -3, w + 8, 22, C.accent, 1, 6)
+    hi.ZIndex = 0
+    local lbl = textLabel(row, f.label, 0, 0, math.max(1, w - 34), 16, C.text, TEXT)
+    lbl.ZIndex = 2
+    local sw = button(row, w - 30, 0, 26, 16)
+    sw.BackgroundColor3 = Color3.new(v.color[1], v.color[2], v.color[3])
+    sw.BackgroundTransparency = 1 - math.clamp(v.color[4], 0, 1)
+    sw.ZIndex = 3
+    corner(sw, 4)
+    local st = Instance.new("UIStroke")
+    st.Color = C.accent
+    st.Thickness = 1
+    st.Transparency = 0.75
+    st.Parent = sw
+    local function update()
+        sw.BackgroundColor3 = Color3.new(v.color[1], v.color[2], v.color[3])
+        sw.BackgroundTransparency = 1 - math.clamp(v.color[4], 0, 1)
+    end
+    sw.Activated:Connect(function()
+        if activePopup and activePopup.id == id then
+            closePopup()
+            return
+        end
+        openColorPopup(v, sw, id, update)
+    end)
+    reg[#reg + 1] = update
+    animHighlights[#animHighlights + 1] = { id = id, hi = hi, maxA = 65 }
+    return 16
+end
+
+local function widgetEdit(parent, f, id, x, y, w, ctx)
+    local v = initValue(f, id)
+    local reg = ctx.registry
+    if ctx.scroll then widgetPositions[id] = { scroll = ctx.scroll, y = y } end
+    local row = rect(parent, x, y, w, 38, C.dark, 1, 0)
+    local hi = rect(row, -4, -3, w + 8, 22, C.accent, 1, 6)
+    hi.ZIndex = 0
+    local lbl = textLabel(row, f.label, 0, 0, w, 16, C.text, TEXT)
+    lbl.ZIndex = 2
+    local box = Instance.new("TextBox")
+    box.BackgroundColor3 = C.input
+    box.BorderSizePixel = 0
+    box.Position = UDim2.fromOffset(0, 18)
+    box.Size = UDim2.fromOffset(w, 20)
+    box.Font = FONT
+    box.TextSize = TEXT
+    box.TextColor3 = C.text
+    box.PlaceholderColor3 = C.dim
+    box.PlaceholderText = (f.label == "file") and "hit.wav" or "tag text..."
+    box.Text = v.input or ""
+    box.ClearTextOnFocus = false
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.ClipsDescendants = true
+    box.ZIndex = 3
+    box.Parent = row
+    corner(box, 5)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.Parent = box
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        if v.input ~= box.Text then
+            v.input = box.Text
+            emitChange(id)
+        end
+    end)
+    box.Focused:Connect(function() focusedBox = box end)
+    box.FocusLost:Connect(function()
+        if focusedBox == box then focusedBox = nil end
+    end)
+    local function update()
+        if focusedBox ~= box and box.Text ~= (v.input or "") then
+            box.Text = v.input or ""
+        end
+    end
+    reg[#reg + 1] = update
+    animHighlights[#animHighlights + 1] = { id = id, hi = hi, maxA = 65 }
+    return 38
+end
+
+function buildWidget(parent, f, id, x, y, w, ctx)
+    local kind = f.kind
+    if kind == "sep" then
+        local line = rect(parent, x, y, w, 1, C.accent, A(40))
+        line.ZIndex = 1
+        return 1
+    elseif kind == "check" then
+        return widgetCheck(parent, f, id, x, y, w, ctx)
+    elseif kind == "number" then
+        return widgetNumber(parent, f, id, x, y, w, ctx)
+    elseif kind == "choice" or kind == "multi" then
+        return widgetChoice(parent, f, id, x, y, w, ctx)
+    elseif kind == "picker" then
+        return widgetPicker(parent, f, id, x, y, w, ctx)
+    end
+    return widgetEdit(parent, f, id, x, y, w, ctx)
+end
+
+-- ============================================================================
+-- panels page
+-- ============================================================================
+
+function clearBody()
+    if not body then return end
+    for _, ch in ipairs(body:GetChildren()) do ch:Destroy() end
+    panelRegistry = {}
+    animChecks = {}
+    animHighlights = {}
+    widgetPositions = {}
+end
+
+function renderPanels()
+    local masterOnly = state.page == 1 and valueOf("legitbot_master/0", 0) == 0
+    local w = masterOnly and bodyW or (bodyW - GAP) / 2
+    widgetPositions = {}
+    for col = 0, 1 do
+        local visible = {}
+        for _, c in ipairs(cards) do
+            if c.page == state.page and bit32.band(c.mask, bit32.lshift(1, state.tab)) ~= 0 and c.column == col then
+                if not masterOnly or c.name == "legitbot_master" then
+                    visible[#visible + 1] = c
+                end
+            end
+        end
+        local spacing, padY = 8, 10
+        if state.page == 0 then
+            spacing = (col == 0) and 5 or 4
+            padY = (col == 0) and 9 or 10
+        end
+        if state.page == 5 and state.tab == 0 then
+            spacing = 4
+            padY = 8
+        end
+        if state.page == 2 and state.tab == 0 and col == 1 then
+            spacing = 5
+        end
+        local y = 0
+        for index, c in ipairs(visible) do
+            local count = #c.fields
+            if c.name == "player_chams" and state.tab == 1 then count = 8 end
+            local natural = 2 * padY - spacing
+            for i = 1, count do
+                natural = natural + fieldHeight(c.fields[i]) + spacing
+            end
+            local remaining = #visible - index
+            local h = math.min(natural, bodyH - y - remaining * 64)
+            if h < 20 then h = 20 end
+            local scroll = Instance.new("ScrollingFrame")
+            scroll.BackgroundColor3 = C.card
+            scroll.BorderSizePixel = 0
+            scroll.Position = UDim2.fromOffset(col * (w + GAP), y)
+            scroll.Size = UDim2.fromOffset(w, h)
+            scroll.CanvasSize = UDim2.fromOffset(0, natural)
+            scroll.ScrollBarThickness = 3
+            scroll.ScrollBarImageColor3 = C.accent
+            scroll.ScrollBarImageTransparency = 0.55
+            scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+            scroll.Active = true
+            scroll.ZIndex = 2
+            scroll.Parent = body
+            corner(scroll, 10)
+            local ctx = { registry = panelRegistry, scroll = scroll, group = 0 }
+            local wy = padY
+            local contentW = w - 20
+            local group = 0
+            for i = 1, count do
+                local f = c.fields[i]
+                local id = fieldId(c, i - 1, state.tab, group)
+                local skip = f.label == "landing indicator" and group ~= 0 and group ~= 3 and group ~= 5
+                if not skip then
+                    ctx.group = group
+                    local fh = buildWidget(scroll, f, id, 10, wy, contentW, ctx)
+                    wy = wy + fh + spacing
+                    if i == 1 and f.label == "group" then
+                        group = math.floor(rawNumber(id, 0) + 0.5)
+                    end
+                end
+            end
+            y = y + h + GAP
+        end
+    end
+    if state.scrollTo and state.target then
+        local pos = widgetPositions[state.target]
+        if not pos then
+            for id, p in pairs(widgetPositions) do
+                if string.sub(id, 1, #state.target + 1) == state.target .. "@" then
+                    pos = p
+                    break
+                end
+            end
+        end
+        if pos and pos.scroll.Parent then
+            local canvas = pos.scroll.CanvasSize.Y.Offset
+            local view = pos.scroll.Size.Y.Offset
+            local maxScroll = math.max(0, canvas - view)
+            pos.scroll.CanvasPosition = Vector2.new(0, math.clamp(pos.y - view * 0.45, 0, maxScroll))
+        end
+        state.scrollTo = false
+    end
+end
+
+-- ============================================================================
+-- search
+-- ============================================================================
+
+local function collectResults(query)
+    local q = string.lower(query or "")
+    local res = {}
+    for _, card in ipairs(cards) do
+        local tabs = pages[card.page + 1].tabs
+        for t = 0, #tabs - 1 do
+            if bit32.band(card.mask, bit32.lshift(1, t)) ~= 0 then
+                local category = pages[card.page + 1].name .. " / " .. tabs[t + 1]
+                for i, f in ipairs(card.fields) do
+                    if f.kind ~= "sep" and not (card.name == "player_chams" and t == 1 and (i - 1) >= 8) then
+                        local label = f.label
+                        local hay = string.lower(category .. " " .. label)
+                        local matched = q == "" or string.find(hay, q, 1, true) ~= nil
+                        local subLabel = nil
+                        if not matched and f.popup and #f.popup > 0 then
+                            for _, child in ipairs(f.popup) do
+                                if string.find(string.lower(child.label), q, 1, true) ~= nil then
+                                    matched = true
+                                    subLabel = child.label
+                                    break
+                                end
+                            end
+                        end
+                        if matched then
+                            res[#res + 1] = {
+                                card = card, page = card.page, tab = t,
+                                index = i - 1, label = label, sub = subLabel, category = category,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return res
+end
+
+local function selectResult(r)
+    state.searching = false
+    state.query = ""
+    state.focusSearch = false
+    state.page = r.page
+    state.tab = r.tab
+    if r.page < 2 then state.weapon[r.page] = r.tab end
+    if r.page == 2 then state.playerGroup = r.tab end
+    state.skin = -1
+    state.skinFilter = ""
+    if r.page == 1 and r.card.name ~= "legitbot_master" then
+        if not values["legitbot_master/0"] then
+            values["legitbot_master/0"] = newValue(1, "", 0)
+        else
+            values["legitbot_master/0"].n = 1
+        end
+    end
+    state.target = r.card.name .. "/" .. tostring(r.index)
+    state.highlightUntil = now() + 1.4
+    state.scrollTo = true
+    renderWindow()
+end
+
+function renderSearch()
+    local results = collectResults(state.query)
+    state.results = results
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.BackgroundColor3 = C.card
+    scroll.BorderSizePixel = 0
+    scroll.Position = UDim2.fromOffset(0, 0)
+    scroll.Size = UDim2.fromOffset(bodyW, bodyH)
+    scroll.ScrollBarThickness = 3
+    scroll.ScrollBarImageColor3 = C.accent
+    scroll.ScrollBarImageTransparency = 0.55
+    scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    scroll.Active = true
+    scroll.ZIndex = 2
+    scroll.Parent = body
+    corner(scroll, 10)
+    if #results == 0 then
+        textLabel(scroll, "no results", 10, 10, 200, 20, C.dim, TEXT)
+        scroll.CanvasSize = UDim2.fromOffset(0, bodyH)
+        return
+    end
+    local rowW = bodyW - 20 - 4
+    local y = 10
+    for _, r in ipairs(results) do
+        local label = r.label
+        if r.sub then label = label .. " / " .. r.sub end
+        local b = button(scroll, 10, y, rowW, 44)
+        local bg = rect(b, 0, 0, rowW, 44, C.hoverRow, 1, 8)
+        textLabel(b, label, 8, 4, rowW - 16, 16, C.text, TEXT)
+        textLabel(b, r.category, 8, 23, rowW - 16, 16, C.dim, TEXT)
+        b.MouseEnter:Connect(function() bg.BackgroundTransparency = 0 end)
+        b.MouseLeave:Connect(function() bg.BackgroundTransparency = 1 end)
+        b.Activated:Connect(function() selectResult(r) end)
+        y = y + 44 + 8
+    end
+    scroll.CanvasSize = UDim2.fromOffset(0, math.max(bodyH, y + 2))
+end
+
+function refreshSearchResults()
+    if not state.searching then return end
+    clearBody()
+    renderSearch()
+end
+
+-- ============================================================================
+-- skins catalog
+-- ============================================================================
+
+local catalogItems = {
+    { "AK-47", "M4A4", "M4A1-S", "AWP", "Glock-18", "USP-S", "Desert Eagle", "P250", "P2000", "Five-SeveN",
+      "Tec-9", "Dual Berettas", "CZ75-Auto", "R8 Revolver", "MAC-10", "MP9", "MP7", "MP5-SD", "UMP-45", "P90",
+      "PP-Bizon", "FAMAS", "Galil AR", "AUG", "SG 553", "SSG 08", "SCAR-20", "G3SG1", "XM1014", "Nova", "MAG-7",
+      "Sawed-Off", "M249", "Negev" },
+    { "bayonet", "karambit", "butterfly", "flip", "gut", "huntsman", "falchion", "bowie", "m9 bayonet", "stiletto",
+      "talon", "ursus", "skeleton", "kukri", "survival", "nomad", "paracord", "shadow daggers", "classic", "navaja" },
+    { "sport", "specialist", "driver", "hand wraps", "moto", "bloodhound", "hydra", "broken fang" },
+    { "counter-terrorists", "terrorists" },
+}
+local finishes = { "default", "slate", "aurora", "cobalt", "copper", "carbon", "jade", "ember", "tundra", "ocean", "orchid" }
+local agents = { "default", "operator", "scout", "ranger", "veteran", "specialist" }
+local paints = {
+    rgb(150, 160, 180), rgb(103, 115, 135), rgb(136, 128, 245), rgb(96, 151, 248),
+    rgb(226, 144, 99), rgb(112, 114, 124), rgb(81, 205, 172), rgb(241, 100, 92),
+    rgb(202, 219, 232), rgb(64, 177, 226), rgb(211, 126, 230),
+}
+
+local function silhouette(parent, cx, cy, category, index, color)
+    local function sb(x, y, w, h, r)
+        return rect(parent, cx + x, cy + y, w, h, color, 0, r or 0)
+    end
+    local function sl(x1, y1, x2, y2, t)
+        return lineBox(parent, cx + x1, cy + y1, cx + x2, cy + y2, t, color, 0)
+    end
+    if category == 0 then
+        if index >= 4 and index <= 13 then
+            sb(-21, -10, 43, 10, 2)
+            sl(-11, -1, -17, 18, 10)
+            sl(-5, 5, 4, 5, 2)
+            sl(4, 5, 6, -2, 2)
+        else
+            sb(-20, -7, 43, 11, 2)
+            sl(-16, -3, -39, 3, 9)
+            sl(-11, 1, -17, 15, 7)
+            sl(1, 2, 7, 17, 9)
+            sl(19, -4, 40, -4, 4)
+            if index == 3 or index >= 25 then
+                sl(-15, -12, 8, -12, 5)
+            end
+        end
+    elseif category == 1 then
+        sl(-34, 13, -8, 3, 9)
+        sl(-11, -2, -6, 9, 3)
+        sl(-8, -1, 34, -16, 8)
+        sl(-3, 8, 28, -11, 6)
+    elseif category == 2 then
+        sb(-13, -5, 28, 22, 7)
+        sl(-11, 10, -22, -3, 8)
+        for i = 0, 3 do
+            sb(-13 + 7 * i, -18 + math.abs(i - 1) * 3, 6, 17, 3)
+        end
+    else
+        circle(parent, cx, cy - 10, 20, color, 0)
+        sb(-20, 3, 40, 15, 7)
+    end
+end
+
+local function catalogValue(id, maxIndex)
+    local v = values[id]
+    if not v then
+        v = newValue(0, "", 0)
+        values[id] = v
+    end
+    v.n = math.clamp(math.floor(v.n + 0.5), 0, math.max(0, maxIndex))
+    return v.n
+end
+
+local function fillCatalogGrid(grid)
+    for _, ch in ipairs(grid:GetChildren()) do ch:Destroy() end
+    hoveredCatalog = nil
+    local tab = state.tab
+    local viewingFinishes = state.skin >= 0
+    local finishList = tab == 3 and agents or finishes
+    local items = viewingFinishes and finishList or catalogItems[tab + 1]
+    local filter = viewingFinishes and string.lower(state.skinFilter or "") or ""
+    local w, h, gap = 116, 98, 8
+    local top = viewingFinishes and 42 or 10
+    local shown, row, col = 0, 0, 0
+    local itemId = viewingFinishes and ("skin/" .. tab .. "/" .. tostring(state.skin)) or nil
+    local equippedForItem = viewingFinishes and catalogValue(itemId, #finishList - 1) or nil
+    if viewingFinishes and (tab == 1 or tab == 2) then
+        for j = 1, #catalogItems[tab + 1] do
+            catalogValue("skin/" .. tab .. "/" .. tostring(j - 1), #finishList - 1)
+        end
+    end
+    for i, name in ipairs(items) do
+        local item = i - 1
+        if not viewingFinishes or filter == "" or string.find(string.lower(name), filter, 1, true) ~= nil then
+            local x = 10 + col * (w + gap)
+            local y = top + row * (h + gap)
+            local id, paint, active
+            if viewingFinishes then
+                id = itemId
+                paint = item
+                active = (item == equippedForItem)
+            else
+                id = "skin/" .. tab .. "/" .. tostring(item)
+                paint = catalogValue(id, #finishList - 1)
+                active = paint ~= 0
+            end
+            local cardBtn = button(grid, x, y, w, h)
+            cardBtn.ZIndex = 3
+            local bg = rect(cardBtn, 0, 0, w, h, C.card, 0, 8)
+            local pcol = paints[math.min(paint + 1, #paints)]
+            local silIndex = viewingFinishes and state.skin or item
+            silhouette(bg, w / 2, h * 0.36, tab, silIndex, pcol)
+            rect(bg, 6, h * 0.68, w - 12, 2, active and C.accent or blend(pcol, C.card, 142 / 255), 0, 1)
+            textLabel(bg, name, 2, math.floor(h * 0.70), w - 4, math.floor(h * 0.30),
+                active and C.accent or C.text, 12, Enum.TextXAlignment.Center)
+            cardBtn.MouseEnter:Connect(function()
+                bg.BackgroundColor3 = C.hoverCard
+                if not viewingFinishes and active then
+                    hoveredCatalog = { item = item, id = id, btn = cardBtn, tab = tab }
+                end
+            end)
+            cardBtn.MouseLeave:Connect(function()
+                bg.BackgroundColor3 = C.card
+                if hoveredCatalog and hoveredCatalog.btn == cardBtn then hoveredCatalog = nil end
+            end)
+            cardBtn.Activated:Connect(function()
+                if viewingFinishes then
+                    if tab == 1 or tab == 2 then
+                        for j = 1, #catalogItems[tab + 1] do
+                            local otherId = "skin/" .. tab .. "/" .. tostring(j - 1)
+                            catalogValue(otherId, #finishList - 1)
+                            values[otherId].n = 0
+                        end
+                    end
+                    values[itemId].n = item
+                    state.skin = -1
+                    state.skinFilter = ""
+                    emitChange(itemId)
+                    renderBody()
+                else
+                    state.skin = item
+                    state.skinFilter = ""
+                    renderBody()
+                end
+            end)
+            if not viewingFinishes and active then
+                local more = button(cardBtn, w - 20, 3, 17, 16)
+                more.ZIndex = 6
+                for j = 0, 2 do
+                    circle(more, 2.5 + j * 5.5, 8, 2.6, C.dim, 0, 2)
+                end
+                more.Activated:Connect(function()
+                    openDetailsPopup(tab, item, id, cardBtn, paint)
+                end)
+            end
+            shown = shown + 1
+            col = col + 1
+            if col >= 5 then
+                col = 0
+                row = row + 1
+            end
+        end
+    end
+    if shown == 0 then
+        textLabel(grid, "no results", 10, top, 200, 20, C.dim, TEXT)
+    end
+    local rows = math.ceil(shown / 5)
+    local total = top + rows * (h + gap) - gap + 10
+    grid.CanvasSize = UDim2.fromOffset(0, math.max(bodyH, total))
+    grid.CanvasPosition = Vector2.new(0, 0)
+end
+
+function renderCatalog()
+    local viewingFinishes = state.skin >= 0
+    local grid = Instance.new("ScrollingFrame")
+    grid.BackgroundColor3 = C.card
+    grid.BorderSizePixel = 0
+    grid.Position = UDim2.fromOffset(0, 0)
+    grid.Size = UDim2.fromOffset(bodyW, bodyH)
+    grid.ScrollBarThickness = 3
+    grid.ScrollBarImageColor3 = C.accent
+    grid.ScrollBarImageTransparency = 0.55
+    grid.ScrollingDirection = Enum.ScrollingDirection.Y
+    grid.Active = true
+    grid.ZIndex = 2
+    grid.Parent = body
+    corner(grid, 10)
+    if viewingFinishes then
+        local back = button(body, 10, 10, 72, 24)
+        back.BackgroundColor3 = C.input
+        back.BackgroundTransparency = 0
+        back.ZIndex = 6
+        corner(back, 5)
+        textLabel(back, "< back", 0, 0, 72, 24, C.text, TEXT, Enum.TextXAlignment.Center)
+        back.MouseEnter:Connect(function() back.BackgroundColor3 = C.hoverCard end)
+        back.MouseLeave:Connect(function() back.BackgroundColor3 = C.input end)
+        back.Activated:Connect(function()
+            state.skin = -1
+            state.skinFilter = ""
+            renderBody()
+        end)
+        local filterBox = Instance.new("TextBox")
+        filterBox.BackgroundColor3 = C.input
+        filterBox.BorderSizePixel = 0
+        filterBox.Position = UDim2.fromOffset(90, 10)
+        filterBox.Size = UDim2.fromOffset(bodyW - 20 - 72 - 8, 24)
+        filterBox.Font = FONT
+        filterBox.TextSize = TEXT
+        filterBox.TextColor3 = C.text
+        filterBox.PlaceholderColor3 = C.dim
+        filterBox.PlaceholderText = "search..."
+        filterBox.Text = state.skinFilter or ""
+        filterBox.ClearTextOnFocus = false
+        filterBox.ZIndex = 6
+        filterBox.Parent = body
+        corner(filterBox, 5)
+        local fbPad = Instance.new("UIPadding")
+        fbPad.PaddingLeft = UDim.new(0, 8)
+        fbPad.PaddingRight = UDim.new(0, 8)
+        fbPad.Parent = filterBox
+        filterBox.Focused:Connect(function() focusedBox = filterBox end)
+        filterBox.FocusLost:Connect(function()
+            if focusedBox == filterBox then focusedBox = nil end
+        end)
+        filterBox:GetPropertyChangedSignal("Text"):Connect(function()
+            if state.skinFilter ~= filterBox.Text then
+                state.skinFilter = filterBox.Text
+                fillCatalogGrid(grid)
+            end
+        end)
+    end
+    fillCatalogGrid(grid)
+end
+
+function openDetailsPopup(tab, item, itemId, anchor, equipped)
+    local finishList = tab == 3 and agents or finishes
+    local title = finishList[math.clamp(equipped or 0, 0, #finishList - 1) + 1] or "?"
+    local fields = {}
+    if tab ~= 3 then
+        fields[#fields + 1] = { field = check("stattrak", false), id = itemId .. "/track" }
+        fields[#fields + 1] = { field = number("wear", 0, 1, 0.05, "%.3f"), id = itemId .. "/wear" }
+        fields[#fields + 1] = { field = number("seed", 0, 1000, 0, "%d"), id = itemId .. "/seed" }
+    end
+    local pad, titleH = 10, 16
+    local total = pad + titleH + 8
+    for _, it in ipairs(fields) do
+        total = total + fieldHeight(it.field) + 8
+    end
+    total = total + 22 + pad
+    local WIDTH = 220
+    openPopup(anchor, WIDTH, total, function(frame, close)
+        textLabel(frame, title, pad, pad, WIDTH - pad * 2, titleH, C.text, TEXT)
+        local y = pad + titleH + 8
+        local reg = {}
+        popupRegistry = reg
+        local ctx = { registry = reg, group = 0 }
+        for _, it in ipairs(fields) do
+            local h = buildWidget(frame, it.field, it.id, pad, y, WIDTH - pad * 2, ctx)
+            y = y + h + 8
+        end
+        local remove = button(frame, pad, y, WIDTH - pad * 2, 22)
+        remove.ZIndex = 4
+        textLabel(remove, "remove", 4, 0, WIDTH - 2 * pad - 8, 22, C.text, TEXT)
+        remove.MouseEnter:Connect(function()
+            remove.BackgroundColor3 = C.hoverRow
+            remove.BackgroundTransparency = 0
+        end)
+        remove.MouseLeave:Connect(function()
+            remove.BackgroundTransparency = 1
+        end)
+        remove.Activated:Connect(function()
+            values[itemId].n = 0
+            emitChange(itemId)
+            closePopup()
+            if body and body.Parent then
+                clearBody()
+                renderBody()
+            end
+        end)
+    end, { id = itemId .. "/details" })
+end
+
+-- ============================================================================
+-- configs (profiles in the executor workspace file)
+-- ============================================================================
+
+local PROFILE_FILE = "velocity-profiles.json"
+local PROFILE_PREFIX = "velocity-ui-2 "
+local profiles = {}
+
+local function snapshotCurrent()
+    local vals = {}
+    for id, v in pairs(values) do
+        vals[id] = {
+            n = v.n,
+            key = v.key or "",
+            mode = v.mode or 0,
+            color = { v.color[1], v.color[2], v.color[3], v.color[4] },
+            input = v.input or "",
+        }
+    end
+    return { theme = state.theme, values = vals }
+end
+
+local function applySnapshot(snap)
+    local vals = {}
+    if snap and type(snap.values) == "table" then
+        for id, e in pairs(snap.values) do
+            if type(id) == "string" and #id <= 100 and type(e) == "table" and type(e.n) == "number"
+                and e.n == e.n and math.abs(e.n) <= 100000 then
+                local col = e.color
+                local okCol = type(col) == "table" and type(col[1]) == "number" and type(col[2]) == "number"
+                    and type(col[3]) == "number" and type(col[4]) == "number"
+                vals[id] = {
+                    n = e.n,
+                    key = type(e.key) == "string" and e.key or "",
+                    mode = math.clamp(math.floor(tonumber(e.mode) or 0), 0, 2),
+                    color = okCol
+                        and { math.clamp(col[1], 0, 1), math.clamp(col[2], 0, 1), math.clamp(col[3], 0, 1), math.clamp(col[4], 0, 1) }
+                        or { 0.678, 0.753, 1, 1 },
+                    input = type(e.input) == "string" and string.sub(e.input, 1, 64) or "",
+                }
+            end
+        end
+    end
+    values = vals
+    state.theme = math.clamp(math.floor(tonumber(snap and snap.theme) or 1), 1, #themes)
+    setTheme(state.theme)
+end
+
+local function encodeSnapshot(snap)
+    local ok, data = pcall(HttpService.JSONEncode, HttpService, snap)
+    return PROFILE_PREFIX .. (ok and type(data) == "string" and data or "{}")
+end
+
+local function decodeSnapshot(text)
+    if type(text) ~= "string" or #text == 0 or #text > 1024 * 1024 then return nil end
+    if string.sub(text, 1, #PROFILE_PREFIX) ~= PROFILE_PREFIX then return nil end
+    local ok, t = pcall(HttpService.JSONDecode, HttpService, string.sub(text, #PROFILE_PREFIX + 1))
+    if ok and type(t) == "table" and type(t.values) == "table" then
+        return t
+    end
+    return nil
+end
+
+local function readProfiles()
+    if type(executor.readfile) ~= "function" or type(executor.isfile) ~= "function" then return end
+    local ok, exists = pcall(executor.isfile, PROFILE_FILE)
+    if not ok or not exists then return end
+    local ok2, data = pcall(executor.readfile, PROFILE_FILE)
+    if not ok2 or type(data) ~= "string" or #data == 0 or #data > 1024 * 1024 then return end
+    local ok3, decoded = pcall(HttpService.JSONDecode, HttpService, data)
+    if ok3 and type(decoded) == "table" then
+        for name, snap in pairs(decoded) do
+            if type(name) == "string" and #name > 0 and #name <= 64 and type(snap) == "table" and type(snap.values) == "table" then
+                profiles[name] = snap
+            end
+        end
+    end
+end
+
+local function writeProfiles()
+    if type(executor.writefile) ~= "function" then return false end
+    local copy = {}
+    for name, snap in pairs(profiles) do copy[name] = snap end
+    local ok, data = pcall(HttpService.JSONEncode, HttpService, copy)
+    if not ok or type(data) ~= "string" then return false end
+    local ok2 = pcall(executor.writefile, PROFILE_FILE, data)
+    return ok2
+end
+
+function renderConfigs()
+    local panel = rect(body, 0, 0, bodyW, bodyH, C.card, 0, 10)
+    panel.ZIndex = 2
+    local listW = bodyW - 20 - 4
+    local listY, listH = 40, 289
+    local rowW = listW - 6
+    local refresh
+
+    local searchBox = Instance.new("TextBox")
+    searchBox.BackgroundColor3 = C.input
+    searchBox.BorderSizePixel = 0
+    searchBox.Position = UDim2.fromOffset(10, 10)
+    searchBox.Size = UDim2.fromOffset(bodyW - 20, 24)
+    searchBox.Font = FONT
+    searchBox.TextSize = TEXT
+    searchBox.TextColor3 = C.text
+    searchBox.PlaceholderColor3 = C.dim
+    searchBox.PlaceholderText = "search configs..."
+    searchBox.Text = state.configFilter or ""
+    searchBox.ClearTextOnFocus = false
+    searchBox.ZIndex = 3
+    searchBox.Parent = panel
+    corner(searchBox, 5)
+    local spad = Instance.new("UIPadding")
+    spad.PaddingLeft = UDim.new(0, 8)
+    spad.PaddingRight = UDim.new(0, 8)
+    spad.Parent = searchBox
+    searchBox.Focused:Connect(function() focusedBox = searchBox end)
+    searchBox.FocusLost:Connect(function()
+        if focusedBox == searchBox then focusedBox = nil end
+    end)
+    searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if (state.configFilter or "") ~= searchBox.Text then
+            state.configFilter = searchBox.Text
+            state.selectedConfig = ""
+            state.status = ""
+            state.confirm = 0
+            if refresh then refresh() end
+        end
+    end)
+
+    local listScroll = Instance.new("ScrollingFrame")
+    listScroll.BackgroundTransparency = 1
+    listScroll.BorderSizePixel = 0
+    listScroll.Position = UDim2.fromOffset(10, listY)
+    listScroll.Size = UDim2.fromOffset(listW, listH)
+    listScroll.ScrollBarThickness = 3
+    listScroll.ScrollBarImageColor3 = C.accent
+    listScroll.ScrollBarImageTransparency = 0.55
+    listScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    listScroll.Active = true
+    listScroll.ZIndex = 3
+    listScroll.Parent = panel
+
+    local statusLbl = textLabel(panel, "", 10, 331, bodyW - 20, 16, C.dim, 12)
+    statusLbl.ZIndex = 3
+
+    local btnY = 353
+    local btnW = math.floor((bodyW - 20 - 32) / 5)
+    local btns = {}
+    for i, key in ipairs({ "save", "reset", "delete", "import", "export" }) do
+        local x = 10 + (i - 1) * (btnW + 8)
+        local b = button(panel, x, btnY, btnW, 28)
+        b.ZIndex = 4
+        local bg = rect(b, 0, 0, btnW, 28, C.input, 0, 5)
+        local lbl = textLabel(b, key, 0, 0, btnW, 28, C.text, TEXT, Enum.TextXAlignment.Center)
+        lbl.ZIndex = 2
+        local entry = { key = key, btn = b, bg = bg, label = lbl, disabled = false }
+        btns[i] = entry
+        b.MouseEnter:Connect(function()
+            if not entry.disabled then bg.BackgroundColor3 = C.hoverCard end
+        end)
+        b.MouseLeave:Connect(function()
+            bg.BackgroundColor3 = C.input
+        end)
+        b.Activated:Connect(function()
+            if entry.disabled then return end
+            local k = entry.key
+            if k == "save" then
+                local nm = state.selectedConfig ~= "" and state.selectedConfig or (state.configFilter or "")
+                if nm:match("%S") == nil then return end
+                profiles[nm] = snapshotCurrent()
+                state.selectedConfig = nm
+                state.status = writeProfiles() and "saved" or "could not write profiles"
+                state.confirm = 0
+                refresh()
+            elseif k == "reset" then
+                if state.confirm == 1 then
+                    state.confirm = 0
+                    applySnapshot({ theme = 1 })
+                    state.status = "reset"
+                    renderWindow()
+                else
+                    state.confirm = 1
+                    state.confirmTimeout = now() + 3
+                    refresh()
+                    local stamp = state.confirmTimeout
+                    task.delay(3.05, function()
+                        if state.confirm ~= 0 and state.confirmTimeout == stamp and now() >= stamp - 0.1 then
+                            state.confirm = 0
+                            if gui and state.open and state.page == 6 and not state.searching
+                                and focusedBox == nil and activePopup == nil and body and body.Parent then
+                                clearBody()
+                                renderConfigs()
+                            end
+                        end
+                    end)
+                end
+            elseif k == "delete" then
+                if state.selectedConfig == "" then return end
+                if state.confirm == 2 then
+                    profiles[state.selectedConfig] = nil
+                    state.selectedConfig = ""
+                    state.configFilter = ""
+                    state.status = writeProfiles() and "deleted" or "could not write profiles"
+                    state.confirm = 0
+                    refresh()
+                else
+                    state.confirm = 2
+                    state.confirmTimeout = now() + 3
+                    refresh()
+                    local stamp = state.confirmTimeout
+                    task.delay(3.05, function()
+                        if state.confirm ~= 0 and state.confirmTimeout == stamp and now() >= stamp - 0.1 then
+                            state.confirm = 0
+                            if gui and state.open and state.page == 6 and not state.searching
+                                and focusedBox == nil and activePopup == nil and body and body.Parent then
+                                clearBody()
+                                renderConfigs()
+                            end
+                        end
+                    end)
+                end
+            elseif k == "import" then
+                local data = clipboardGet and clipboardGet() or nil
+                local snap = decodeSnapshot(data)
+                if snap then
+                    applySnapshot(snap)
+                    state.selectedConfig = ""
+                    state.configFilter = ""
+                    state.status = "imported / type a name to save"
+                    state.confirm = 0
+                    renderWindow()
+                else
+                    state.status = "invalid clipboard data"
+                    state.confirm = 0
+                    refresh()
+                end
+            elseif k == "export" then
+                if clipboardSet then
+                    local okc = pcall(clipboardSet, encodeSnapshot(snapshotCurrent()))
+                    state.status = okc and "copied to clipboard" or "clipboard unavailable"
+                else
+                    state.status = "clipboard unavailable"
+                end
+                state.confirm = 0
+                refresh()
+            end
+        end)
+    end
+
+    refresh = function()
+        if searchBox.Text ~= (state.configFilter or "") then
+            searchBox.Text = state.configFilter or ""
+        end
+        for _, ch in ipairs(listScroll:GetChildren()) do ch:Destroy() end
+        local names = {}
+        for name in pairs(profiles) do names[#names + 1] = name end
+        table.sort(names)
+        local filter = string.lower(state.configFilter or "")
+        local y = 0
+        local any = false
+        for _, name in ipairs(names) do
+            if filter == "" or string.find(string.lower(name), filter, 1, true) ~= nil then
+                any = true
+                local sel = state.selectedConfig == name
+                local row = button(listScroll, 0, y, rowW, 28)
+                row.ZIndex = 3
+                local bg = rect(row, 0, 0, rowW, 28, sel and C.selected or C.hoverRow, sel and 0 or 1, 6)
+                local l = textLabel(row, name, 8, 0, rowW - 16, 28, sel and C.accent or C.text, TEXT)
+                l.ZIndex = 2
+                row.MouseEnter:Connect(function()
+                    if not sel then bg.BackgroundTransparency = 0 end
+                end)
+                row.MouseLeave:Connect(function()
+                    if not sel then bg.BackgroundTransparency = 1 end
+                end)
+                row.Activated:Connect(function()
+                    local snap = profiles[name]
+                    if not snap then return end
+                    applySnapshot(snap)
+                    state.selectedConfig = name
+                    state.status = "loaded"
+                    state.confirm = 0
+                    renderWindow()
+                end)
+                y = y + 28 + 8
+            end
+        end
+        if not any then
+            textLabel(listScroll, "no configs found", 0, 0, rowW, 20, C.dim, TEXT)
+        end
+        listScroll.CanvasSize = UDim2.fromOffset(0, math.max(listH, y))
+        statusLbl.Text = (state.status ~= "" and state.status) or "type a name above to save / select a config to load"
+        local nm = state.selectedConfig ~= "" and state.selectedConfig or (state.configFilter or "")
+        local hasName = nm:match("%S") ~= nil
+        for _, b in ipairs(btns) do
+            local disabled = false
+            local text = b.key
+            if b.key == "save" then
+                disabled = not hasName
+            elseif b.key == "reset" then
+                text = state.confirm == 1 and "confirm" or "reset"
+            elseif b.key == "delete" then
+                disabled = state.selectedConfig == ""
+                text = state.confirm == 2 and "confirm" or "delete"
+            end
+            b.disabled = disabled
+            b.label.Text = text
+            b.label.TextColor3 = disabled and C.dim or C.text
+            b.bg.BackgroundColor3 = C.input
+        end
+    end
+    refresh()
+end
+
+function renderBody()
+    clearBody()
+    if state.searching then
+        renderSearch()
+    elseif state.page == 4 then
+        renderCatalog()
+    elseif state.page == 6 then
+        renderConfigs()
+    else
+        renderPanels()
+    end
+end
+
+-- ============================================================================
+-- navigation chrome
+-- ============================================================================
+
+local winOffset = { x = 0, y = 0 }
+local lastLogoTap = 0
+
+function setOpen(v)
+    state.open = v and true or false
+    if window then window.Visible = state.open end
+    if not state.open then
+        closePopup()
+        focusedBox = nil
+        state.listening = ""
+    end
+end
+
+local function toggleMenu()
+    setOpen(not state.open)
+end
+
+local function paintTabs(pa)
+    if not pa or not pa.pill or not pa.pill.Parent then return end
+    for i, lab in ipairs(pa.labels) do
+        local x = pa.w * (i - 1)
+        if math.abs(state.pillX - x) < pa.w * 0.5 then
+            lab.TextColor3 = C.dark
+        elseif pa.hovered == i then
+            lab.TextColor3 = C.text
+        else
+            lab.TextColor3 = C.dim
+        end
+    end
+end
+
+local function navigate(page, tab)
+    state.page = page
+    state.tab = tab
+    if page < 2 then state.weapon[page] = tab end
+    if page == 2 then state.playerGroup = tab end
+    state.searching = false
+    state.query = ""
+    state.focusSearch = false
+    state.skin = -1
+    state.skinFilter = ""
+    state.target = nil
+    state.scrollTo = false
+    renderWindow()
+end
+
+local function openSearch()
+    state.searching = true
+    state.query = ""
+    state.focusSearch = true
+    state.target = nil
+    state.scrollTo = false
+    if state.page == 4 then state.skin = -1; state.skinFilter = "" end
+    renderWindow()
+end
+
+local function closeSearch()
+    state.searching = false
+    state.query = ""
+    state.focusSearch = false
+    state.target = nil
+    renderWindow()
+end
+
+local function buildNav()
+    local searching = state.searching
+
+    -- logo (drag handle, double tap toggles the window)
+    local logo = rect(content, GAP, GAP, SIDE, BAR, C.card, 0, 10)
+    local logoAccent = rect(logo, 4, 4, SIDE - 8, BAR - 8, C.accent, 0, 8)
+    glyph(logoAccent, "logo", (SIDE - 8) / 2, (BAR - 8) / 2, C.dark)
+    local dragBtn = button(logo, 0, 0, SIDE, BAR)
+    dragBtn.ZIndex = 5
+    dragBtn.InputBegan:Connect(function(input)
+        local ut = input.UserInputType
+        if ut ~= Enum.UserInputType.MouseButton1 and ut ~= Enum.UserInputType.Touch then return end
+        local t = now()
+        if t - lastLogoTap < 0.35 then
+            lastLogoTap = 0
+            toggleMenu()
+            return
+        end
+        lastLogoTap = t
+        beginDrag(function(inp)
+            local d = inp.Delta
+            if not d then return end
+            winOffset.x = winOffset.x + d.X
+            winOffset.y = winOffset.y + d.Y
+            local sz = gui.AbsoluteSize
+            local limitX = math.max(0, (sz.X - W * windowScale) / 2)
+            local limitY = math.max(0, (sz.Y - H * windowScale) / 2)
+            winOffset.x = math.clamp(winOffset.x, -limitX, limitX)
+            winOffset.y = math.clamp(winOffset.y, -limitY, limitY)
+            window.Position = UDim2.new(0.5, winOffset.x, 0.5, winOffset.y)
+        end)
+    end)
+
+    -- left rail
+    local rail = rect(content, GAP, BODY_Y, SIDE, BODY_H, C.card, 0, 10)
+    for i = 0, 6 do
+        local active = state.page == i
+        local btn = button(rail, 3.5, 4 + 39 * i, 35, 35)
+        rect(btn, 0, 0, 35, 35, C.accent, active and 0 or 1, 8)
+        glyph(btn, pageGlyphs[i + 1], 17.5, 17.5, active and C.dark or C.dim)
+        btn.Activated:Connect(function()
+            if state.page ~= i then navigate(i, 0) end
+        end)
+    end
+
+    local avatarY = BODY_H - 21.5
+    if not searching then
+        for i = 1, 5 do
+            local cy = avatarY - 66.5 + 9 * (i - 1)
+            local active = state.theme == i
+            local swBtn = button(rail, SIDE / 2 - 8, cy - 7, 16, 14)
+            swBtn.ZIndex = 4
+            if active then
+                circle(swBtn, 8, 7, 11, C.text, 0, 2)
+                circle(swBtn, 8, 7, 7.8, themes[i].accent, 0, 2)
+            else
+                circle(swBtn, 8, 7, 7.2, themes[i].accent, 0, 2)
+            end
+            swBtn.Activated:Connect(function()
+                if state.theme ~= i then
+                    state.theme = i
+                    setTheme(i)
+                    renderWindow()
+                end
+            end)
+        end
+    end
+    local avatar = circle(rail, SIDE / 2, avatarY, 35, C.hoverRow, 0, 2)
+    glyph(avatar, "person", 17.5, 17.5, C.accent)
+
+    -- top bar
+    local topW = BODY_W - BAR - GAP
+    local top = rect(content, BODY_X, GAP, topW, BAR, C.card, 0, 10)
+
+    local util = button(content, W - GAP - BAR, GAP, BAR, BAR)
+    util.ZIndex = 6
+    rect(util, 0, 0, BAR, BAR, C.card, 0, 10)
+    local utilIcon = rect(util, 0, 0, BAR, BAR, C.dark, 1, 0)
+    local function paintUtil(hovered)
+        for _, ch in ipairs(utilIcon:GetChildren()) do ch:Destroy() end
+        glyph(utilIcon, searching and "close" or "search", BAR / 2, BAR / 2, hovered and C.text or C.dim)
+    end
+    paintUtil(false)
+    util.MouseEnter:Connect(function() paintUtil(true) end)
+    util.MouseLeave:Connect(function() paintUtil(false) end)
+    util.Activated:Connect(function()
+        if state.searching then closeSearch() else openSearch() end
+    end)
+
+    if searching then
+        animPill = nil
+        local box = Instance.new("TextBox")
+        box.BackgroundColor3 = C.input
+        box.BorderSizePixel = 0
+        box.Position = UDim2.fromOffset(5, 4)
+        box.Size = UDim2.fromOffset(topW - 10, 27)
+        box.Font = FONT
+        box.TextSize = TEXT
+        box.TextColor3 = C.text
+        box.PlaceholderColor3 = C.dim
+        box.PlaceholderText = "i want to find..."
+        box.Text = state.query
+        box.ClearTextOnFocus = false
+        box.ZIndex = 5
+        box.Parent = top
+        corner(box, 5)
+        local bp = Instance.new("UIPadding")
+        bp.PaddingLeft = UDim.new(0, 8)
+        bp.PaddingRight = UDim.new(0, 8)
+        bp.Parent = box
+        box.Focused:Connect(function() focusedBox = box end)
+        box.FocusLost:Connect(function(enterPressed)
+            if focusedBox == box then focusedBox = nil end
+            if enterPressed and state.searching and state.results[1] then
+                selectResult(state.results[1])
+            end
+        end)
+        box:GetPropertyChangedSignal("Text"):Connect(function()
+            if state.searching and state.query ~= box.Text then
+                state.query = box.Text
+                refreshSearchResults()
+            end
+        end)
+        if state.focusSearch then
+            state.focusSearch = false
+            task.defer(function()
+                if box.Parent then
+                    box:CaptureFocus()
+                    box.CursorPosition = #box.Text + 1
+                end
+            end)
+        end
+        return
+    end
+
+    local tabs = pages[state.page + 1].tabs
+    local n = #tabs
+    local w = (topW - 8) / n
+    if state.pillPage ~= state.page then
+        state.pillPage = state.page
+        state.pillX = w * state.tab
+    end
+    state.pillX = math.clamp(state.pillX, 0, w * math.max(0, n - 1))
+    local pill = rect(top, 4 + state.pillX, 4, w, 27, C.accent, 0, 8)
+    pill.ZIndex = 3
+    local pa = {
+        pill = pill, w = w, target = w * state.tab, labels = {}, hovered = nil, n = n,
+    }
+    animPill = pa
+    for i = 1, n do
+        local x = 4 + w * (i - 1)
+        local btn = button(top, x, 4, w, 27)
+        btn.ZIndex = 5
+        local lab = textLabel(btn, tabs[i], 0, 0, w, 27, C.dim, TEXT, Enum.TextXAlignment.Center)
+        lab.ZIndex = 2
+        btn.MouseEnter:Connect(function()
+            pa.hovered = i
+            paintTabs(pa)
+        end)
+        btn.MouseLeave:Connect(function()
+            if pa.hovered == i then
+                pa.hovered = nil
+                paintTabs(pa)
+            end
+        end)
+        btn.Activated:Connect(function()
+            if state.tab ~= i - 1 then navigate(state.page, i - 1) end
+        end)
+        pa.labels[i] = lab
+    end
+    paintTabs(pa)
+end
+
+function updateScale()
+    if not gui or not window then return end
+    local sz = gui.AbsoluteSize
+    if sz.X < 1 or sz.Y < 1 then return end
+    local s = math.clamp(math.min(sz.X / 748, sz.Y / 652), 0.45, 1.6)
+    windowScale = s
+    if windowScaleObj then windowScaleObj.Scale = s end
+    if hudScaleObj then hudScaleObj.Scale = s end
+    if hudLayer then hudLayer.Size = UDim2.fromOffset(sz.X / s, sz.Y / s) end
+    local limitX = math.max(0, (sz.X - W * s) / 2)
+    local limitY = math.max(0, (sz.Y - H * s) / 2)
+    winOffset.x = math.clamp(winOffset.x, -limitX, limitX)
+    winOffset.y = math.clamp(winOffset.y, -limitY, limitY)
+    window.Position = UDim2.new(0.5, winOffset.x, 0.5, winOffset.y)
+end
+
+function renderWindow()
+    closePopup()
+    if not content then return end
+    for _, ch in ipairs(content:GetChildren()) do ch:Destroy() end
+    state.listening = ""
+    focusedBox = nil
+    hoveredBind = nil
+    hoveredCatalog = nil
+    panelRegistry = {}
+    popupRegistry = {}
+    animChecks = {}
+    animHighlights = {}
+    animPill = nil
+    widgetPositions = {}
+    if windowStroke then windowStroke.Color = C.accent end
+    window.BackgroundColor3 = C.window
+    window.Visible = state.open
+    body = rect(content, BODY_X, BODY_Y, BODY_W, BODY_H, C.dark, 1, 0)
+    buildNav()
+    buildHud()
+    renderBody()
+    updateScale()
+end
+
+-- ============================================================================
+-- HUD data + builders
+-- ============================================================================
+
+local hud = {
+    speed = -1, seconds = -1, duration = 40, damage = 0,
+    siteB = false, lethal = false, defusing = false, scoped = false,
+    spectators = {}, user = nil, map = nil, ping = -1, tickRate = 60,
+    autoSpeed = true, autoPing = true,
+}
+Velocity.Hud = hud
+
+local hudRefs = nil
+local history = {}
+local smoothedSpeed = 0
+local chartScale = 50
+local scopeVal = 0
+local fpsSmooth = 60
+local pingTimer = 0
+local notices = {}
+
+function buildHud()
+    for _, ch in ipairs(hudLayer:GetChildren()) do ch:Destroy() end
+    hudRefs = {}
+    local r = hudRefs
+
+    -- crosshair overlay
+    local cross = rect(hudLayer, 0, 0, 0, 0, Color3.new(1, 1, 1), 1, 0)
+    cross.AnchorPoint = Vector2.new(0.5, 0.5)
+    cross.Position = UDim2.fromScale(0.5, 0.5)
+    cross.ZIndex = 3
+    local crossOuter = rect(cross, 0, 0, 0, 0, rgb(15, 15, 25), 0, 0)
+    crossOuter.AnchorPoint = Vector2.new(0.5, 0.5)
+    local crossInner = rect(cross, 0, 0, 0, 0, C.accent, 0, 0)
+    crossInner.AnchorPoint = Vector2.new(0.5, 0.5)
+    r.cross, r.crossOuter, r.crossInner = cross, crossOuter, crossInner
+
+    -- scope overlay
+    local scope = rect(hudLayer, 0, 0, 0, 0, Color3.new(1, 1, 1), 1, 0)
+    scope.AnchorPoint = Vector2.new(0.5, 0.5)
+    scope.Position = UDim2.fromScale(0.5, 0.5)
+    scope.ZIndex = 2
+    local scopeLines = {}
+    for i = 1, 4 do
+        local glows = {}
+        for k = 1, 4 do
+            glows[k] = rect(scope, 0, 0, 0, 0, C.accent, 0, 0)
+        end
+        local line = rect(scope, 0, 0, 0, 0, C.accent, 0, 0)
+        local grad = Instance.new("UIGradient")
+        grad.Parent = line
+        scopeLines[i] = { glows = glows, line = line, grad = grad }
+    end
+    r.scope, r.scopeLines = scope, scopeLines
+
+    -- bomb timer
+    local bomb = rect(hudLayer, 0, 0, 0, 24, C.elevated, A(225), 8)
+    bomb.AnchorPoint = Vector2.new(0.5, 0)
+    bomb.Position = UDim2.new(0.5, 0, 0, 175)
+    bomb.ZIndex = 4
+    local bombPills = {}
+    for i = 1, 3 do
+        local bg = rect(bomb, 0, 2, 0, 20, C.child, 0, 6)
+        local l = textLabel(bomb, "", 0, 0, 0, 24, C.accent, TEXT)
+        local u = textLabel(bomb, "", 0, 0, 0, 24, C.muted, TEXT)
+        bombPills[i] = { bg = bg, label = l, unit = u }
+    end
+    r.bomb, r.bombPills = bomb, bombPills
+
+    -- watermark
+    local wm = rect(hudLayer, 0, 0, 0, 24, C.elevated, A(225), 8)
+    wm.AnchorPoint = Vector2.new(1, 0)
+    wm.Position = UDim2.new(1, -10, 0, 10)
+    wm.ZIndex = 4
+    local logoText = "velocity.cat"
+    local logoW = 37 + textWidth(logoText, TEXT)
+    local wmLogo = rect(wm, 2, 2, logoW, 20, C.accent, 0, 6)
+    glyph(wmLogo, "logo", 14.5, 10, C.dark)
+    textLabel(wmLogo, logoText, 29, 0, textWidth(logoText, TEXT) + 4, 20, C.dark, TEXT)
+    local wmPills = {}
+    for i = 1, 7 do
+        local bg = rect(wm, 0, 2, 0, 20, C.child, 0, 6)
+        local l = textLabel(wm, "", 0, 0, 0, 24, C.accent, TEXT)
+        local u = textLabel(wm, "", 0, 0, 0, 24, C.muted, TEXT)
+        wmPills[i] = { bg = bg, label = l, unit = u }
+    end
+    r.wm, r.wmLogoW, r.wmPills = wm, logoW, wmPills
+
+    -- spectators (right, vertically centred)
+    local spec = rect(hudLayer, 0, 0, 0, 0, Color3.new(1, 1, 1), 1, 0)
+    spec.AnchorPoint = Vector2.new(1, 0.5)
+    spec.Position = UDim2.new(1, -14, 0.5, 0)
+    spec.ZIndex = 4
+    r.spec, r.specSig = spec, ""
+
+    -- keybinds (left, vertically centred)
+    local keys = rect(hudLayer, 0, 0, 0, 0, Color3.new(1, 1, 1), 1, 0)
+    keys.AnchorPoint = Vector2.new(0, 0.5)
+    keys.Position = UDim2.new(0, 10, 0.5, 0)
+    keys.ZIndex = 4
+    r.keys, r.keysSig = keys, ""
+
+    -- velocity counter + chart (bottom centre)
+    local vel = rect(hudLayer, 0, 0, 0, 0, C.elevated, A(225), 10)
+    vel.AnchorPoint = Vector2.new(0.5, 1)
+    vel.Position = UDim2.new(0.5, 0, 1, -80)
+    vel.ZIndex = 4
+    local velCounter = rect(vel, 0, 4, 0, 24, C.child, 0, 7)
+    velCounter.ZIndex = 1
+    local velSpeedLbl = textLabel(vel, "0", 0, 4, 0, 24, C.accent, TEXT)
+    velSpeedLbl.ZIndex = 3
+    local velUnitLbl = textLabel(vel, " u/s", 0, 4, 0, 24, C.muted, TEXT)
+    velUnitLbl.ZIndex = 3
+    local velChart = rect(vel, 4, 0, 0, 0, C.child, 0, 7)
+    velChart.ZIndex = 1
+    local velBase = rect(vel, 0, 0, 0, 1, Color3.new(1, 1, 1), 0, 0)
+    velBase.ZIndex = 2
+    local velDot = circle(vel, 0, 0, 4, C.accent, 0, 8)
+    r.vel, r.velCounter, r.velSpeedLbl, r.velUnitLbl = vel, velCounter, velSpeedLbl, velUnitLbl
+    r.velChart, r.velBase, r.velDot = velChart, velBase, velDot
+    r.velBars, r.velSegs = {}, {}
+
+    -- notifications (top-left)
+    local notes = rect(hudLayer, 0, 15, 0, 0, Color3.new(1, 1, 1), 1, 0)
+    notes.ZIndex = 6
+    r.notes = notes
+    for _, n in ipairs(notices) do n.frame = nil end
+end
+
+local function buildNoticeFrame(n, parent)
+    local miss = n.miss
+    local col = miss and rgb(255, 100, 100) or C.accent
+    local spanW = 0
+    for _, s in ipairs(n.spans) do spanW = spanW + textWidth(tostring(s), TEXT) end
+    local w = 16 + spanW
+    local totalW = w + 26
+    local cg = Instance.new("CanvasGroup")
+    cg.BackgroundTransparency = 1
+    cg.BorderSizePixel = 0
+    cg.Size = UDim2.fromOffset(totalW, 24)
+    cg.Position = UDim2.fromOffset(-17, 0)
+    cg.ZIndex = 6
+    cg.Parent = parent
+    rect(cg, 0, 0, totalW, 24, C.elevated, A(225), 8)
+    rect(cg, 2, 2, 20, 20, col, 0, 6)
+    glyph(cg, miss and "cross" or "check", 12, 12, C.dark)
+    rect(cg, 24, 2, w, 20, C.child, 0, 6)
+    local tx = 32
+    for i, s in ipairs(n.spans) do
+        local txt = tostring(s)
+        local tw = textWidth(txt, TEXT)
+        local target = (i % 2 == 1) and blend(col, C.child, 82 / 255) or col
+        textLabel(cg, txt, tx, 0, tw + 4, 24, target, TEXT)
+        tx = tx + tw
+    end
+    n.frame = cg
+end
+
+local function pushNotice(miss, spans)
+    local id = miss and "misc_impacts/3" or "misc_impacts/0"
+    local duration = math.clamp(valueOf(id .. "/0", miss and 4.5 or 3.5), 0.5, 10)
+    notices[#notices + 1] = {
+        start = now(), miss = miss and true or false, duration = duration,
+        spans = spans, frame = nil,
+    }
+end
+
+local function computeBindRows()
+    local rows = {}
+    local nextY = 27
+    local maxY = 27 + 32 * 24
+    for _, c in ipairs(cards) do
+        local group = 0
+        if c.page < 2 then
+            group = state.weapon[c.page] or 0
+        elseif c.page == 2 then
+            group = state.playerGroup or 0
+        end
+        if not (c.page == 2 and bit32.band(c.mask, bit32.lshift(1, group)) == 0) then
+            local selector = math.floor(valueOf(c.name .. "/0", 0) + 0.5)
+            local function visit(f, id)
+                if f.kind ~= "check" then return end
+                if f.key and f.key ~= "" and not values[id] then
+                    initValue(f, id)
+                end
+                local v = values[id]
+                if v and v.key ~= "" then
+                    local enabled = checked(v)
+                    if c.page == 1 and c.name ~= "legitbot_master" and valueOf("legitbot_master/0", 0) == 0 then
+                        enabled = false
+                    end
+                    if c.page == 0 and string.find(id, "@", 1, true) ~= nil and valueOf("ragebot_aimbot/0", 1) == 0 then
+                        enabled = false
+                    end
+                    if c.name == "ragebot_antiaim" and valueOf("ragebot_antiaim/0", 1) == 0 then
+                        enabled = false
+                    end
+                    if enabled and nextY < maxY then
+                        local row = { label = f.label, toggle = (v.mode or 0) == 0, extra = "", y = nextY }
+                        if f.label == "min damage override" or f.label == "hit chance override" then
+                            local hc = f.label == "hit chance override"
+                            local base = math.floor(valueOf(id .. "/0", hc and 75 or 11) + 0.5)
+                            row.extra = tostring(base) .. (hc and "%" or "")
+                        end
+                        rows[#rows + 1] = row
+                        nextY = nextY + 24
+                    end
+                end
+                if f.popup and #f.popup > 0 then
+                    for j, child in ipairs(f.popup) do
+                        visit(child, id .. "/" .. tostring(j - 1))
+                    end
+                end
+            end
+            for i, f in ipairs(c.fields) do
+                if c.name == "player_chams" and group == 1 and (i - 1) >= 8 then break end
+                visit(f, fieldId(c, i - 1, group, selector))
+            end
+        end
+    end
+    return rows
+end
+
+local function buildKeybindRows(container, rows)
+    for _, ch in ipairs(container:GetChildren()) do ch:Destroy() end
+    local total = 27 + 24 * #rows
+    local top = -total / 2
+    local hs = "keybinds"
+    local hw = textWidth(hs, TEXT) + 16
+    local head = rect(container, 0, top, hw + 26, 24, C.elevated, A(225), 8)
+    rect(head, 2, 2, hw, 20, C.child, 0, 6)
+    textLabel(head, hs, 10, 0, hw, 24, C.accent, TEXT)
+    local sq = rect(head, hw + 4, 2, 20, 20, C.accent, 0, 6)
+    glyph(sq, "keyboard", 10, 10, C.dark)
+    for _, row in ipairs(rows) do
+        local y = top + row.y
+        local lw = textWidth(row.label, TEXT) + 16
+        local vw = row.extra ~= "" and (textWidth(row.extra, TEXT) + 18) or 0
+        local bg = rect(container, 0, y, lw + 4 + vw, 21, C.elevated, A(215), 8)
+        rect(bg, 2, 2, lw, 17, C.child, 0, 6)
+        local col = (row.toggle and vw == 0) and C.muted or C.accent
+        textLabel(bg, row.label, 10, 0, lw, 21, col, TEXT)
+        if vw > 0 then
+            local badge = rect(bg, 4 + lw, 2, vw - 2, 17, C.accent, 0, 5)
+            textLabel(badge, row.extra, 8, 0, vw - 2, 17, C.dark, TEXT)
+        end
+    end
+end
+
+local function rebuildSpectators(container, list)
+    for _, ch in ipairs(container:GetChildren()) do ch:Destroy() end
+    local names = {}
+    for i, person in ipairs(list) do
+        if type(person) == "table" then
+            names[i] = tostring(person.name or "?")
+        else
+            names[i] = tostring(person)
+        end
+    end
+    local n = #names
+    if n == 0 then return end
+    local totalH = 27 * n + 24
+    local y0 = -totalH / 2
+    local hs = "spectators"
+    local hw = textWidth(hs, TEXT) + 16
+    local head = rect(container, 0, 0, hw + 26, 24, C.elevated, A(225), 8)
+    head.AnchorPoint = Vector2.new(1, 0)
+    head.Position = UDim2.fromOffset(0, y0)
+    rect(head, 2, 2, hw, 20, C.child, 0, 6)
+    textLabel(head, hs, 10, 0, hw, 24, C.accent, TEXT)
+    local sq = rect(head, hw + 4, 2, 20, 20, C.accent, 0, 6)
+    glyph(sq, "person", 10, 10, C.dark)
+    for i, name in ipairs(names) do
+        local y = y0 + 27 * i
+        local rw = textWidth(name, TEXT) + 16
+        local row = rect(container, 0, 0, rw + 4 + 22, 24, C.elevated, A(225), 8)
+        row.AnchorPoint = Vector2.new(1, 0)
+        row.Position = UDim2.fromOffset(0, y)
+        rect(row, 2, 2, rw, 20, C.child, 0, 6)
+        textLabel(row, name, 10, 0, rw, 24, C.accent, TEXT)
+        local av = rect(row, 4 + rw, 2, 22, 22, C.accent, 0, 6)
+        textLabel(av, string.upper(string.sub(name, 1, 1)), 0, 0, 22, 22, C.dark, 12, Enum.TextXAlignment.Center, FONT_BOLD)
+    end
+end
+
+function updateHud(dt)
+    local r = hudRefs
+    if not r then return end
+
+    -- live data ------------------------------------------------------------
+    if hud.user == nil or hud.user == "" then
+        hud.user = (LocalPlayer and (LocalPlayer.DisplayName or LocalPlayer.Name)) or "developer"
+    end
+    if hud.map == nil or hud.map == "" then
+        local mapName = tostring(game.Name or "")
+        if mapName == "" then mapName = "place " .. tostring(game.PlaceId) end
+        if #mapName > 18 then mapName = string.sub(mapName, 1, 17) .. "..." end
+        hud.map = mapName
+    end
+    if hud.autoSpeed ~= false then
+        local spd = -1
+        local char = LocalPlayer and LocalPlayer.Character
+        if char then
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local v = hrp.AssemblyLinearVelocity
+                local mag = math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+                if mag < 1 then mag = 0 end
+                spd = mag
+            end
+        end
+        hud.speed = spd
+    end
+    if hud.autoPing ~= false then
+        pingTimer = pingTimer - dt
+        if pingTimer <= 0 then
+            pingTimer = 0.5
+            local ok, val = pcall(function()
+                return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+            end)
+            if ok and type(val) == "number" then
+                hud.ping = math.floor(val + 0.5)
+            else
+                hud.ping = -1
+            end
+        end
+    end
+    if hud.speed >= 0 then
+        smoothedSpeed = smoothedSpeed + (hud.speed - smoothedSpeed) * math.min(1, dt * 8)
+    end
+
+    -- crosshair overlay ----------------------------------------------------
+    local crossOn = valueOf("misc_hud/0", 1) ~= 0
+    r.cross.Visible = crossOn
+    if crossOn then
+        local s = math.clamp(valueOf("misc_hud/0/0", 1), 0.5, 10)
+        local o = math.clamp(valueOf("misc_hud/0/1", 1), 0, 4)
+        local osz = 2 * (s + o)
+        r.crossOuter.Size = UDim2.fromOffset(osz, osz)
+        r.crossOuter.BackgroundColor3 = colorOf("misc_hud/0/3")
+        r.crossOuter.BackgroundTransparency = o > 0 and (1 - colorAlphaOf("misc_hud/0/3", 200 / 255)) or 1
+        r.crossInner.Size = UDim2.fromOffset(2 * s, 2 * s)
+        r.crossInner.BackgroundColor3 = colorOf("misc_hud/0/2")
+        r.crossInner.BackgroundTransparency = 1 - colorAlphaOf("misc_hud/0/2", 1)
+    end
+
+    -- scope overlay --------------------------------------------------------
+    local scopeOn = valueOf("misc_hud/1", 1) ~= 0 and hud.scoped
+    local animSpeed = math.clamp(valueOf("misc_hud/1/3", 10), 1, 30)
+    scopeVal = scopeVal + ((scopeOn and 1 or 0) - scopeVal) * math.min(1, dt * animSpeed)
+    if scopeVal < 0.001 and not scopeOn then scopeVal = 0 end
+    r.scope.Visible = scopeVal > 0.01
+    if r.scope.Visible then
+        local len = math.clamp(valueOf("misc_hud/1/0", 125), 10, 500) * scopeVal
+        local space = math.clamp(valueOf("misc_hud/1/1", 8), 0, 50) + 40 * (1 - scopeVal)
+        local th = math.clamp(valueOf("misc_hud/1/2", 0.5), 0.5, 5)
+        local col = colorOf("misc_hud/1/4")
+        local lineAlpha = scopeVal * colorAlphaOf("misc_hud/1/4", 1)
+        local glow = valueOf("misc_hud/1/7", 1) ~= 0
+        local gs = math.clamp(valueOf("misc_hud/1/8", 1), 0, 1)
+        local fadeIn = valueOf("misc_hud/1/5", 1) ~= 0
+        local dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+        for i, sl in ipairs(r.scopeLines) do
+            local d = dirs[i]
+            local horizontal = d[1] ~= 0
+            local px = d[1] * space
+            local py = d[2] * space
+            local lx, ly
+            if horizontal then
+                lx = (d[1] > 0) and px or (px - len)
+                ly = -th / 2
+            else
+                lx = -th / 2
+                ly = (d[2] > 0) and py or (py - len)
+            end
+            for k, g in ipairs(sl.glows) do
+                g.Visible = glow
+                if glow then
+                    local gt = th + 3 * k
+                    g.BackgroundColor3 = col
+                    g.BackgroundTransparency = 1 - math.clamp(lineAlpha * 0.045 * gs, 0, 1)
+                    if horizontal then
+                        g.Position = UDim2.fromOffset(lx, -gt / 2)
+                        g.Size = UDim2.fromOffset(len, gt)
+                    else
+                        g.Position = UDim2.fromOffset(-gt / 2, ly)
+                        g.Size = UDim2.fromOffset(gt, len)
+                    end
+                end
+            end
+            sl.line.BackgroundColor3 = col
+            sl.line.BackgroundTransparency = 0
+            sl.line.Position = UDim2.fromOffset(lx, ly)
+            sl.line.Size = UDim2.fromOffset(horizontal and len or th, horizontal and th or len)
+            sl.grad.Rotation = horizontal and (d[1] > 0 and 0 or 180) or (d[2] > 0 and 90 or 270)
+            if fadeIn then
+                sl.grad.Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, 1),
+                    NumberSequenceKeypoint.new(0.5, 1 - lineAlpha),
+                    NumberSequenceKeypoint.new(1, 1 - lineAlpha),
+                })
+            else
+                sl.grad.Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, 1 - lineAlpha),
+                    NumberSequenceKeypoint.new(1, 1 - lineAlpha),
+                })
+            end
+        end
+    end
+
+    -- bomb timer -----------------------------------------------------------
+    local showBomb = valueOf("esp_other/0", 1) ~= 0 and hud.seconds >= 0
+    r.bomb.Visible = showBomb
+    if showBomb then
+        local frac = math.clamp(hud.seconds / math.max(0.01, hud.duration or 40), 0, 1)
+        local expired = hud.seconds <= 0
+        local timerCol
+        if expired then
+            timerCol = rgb(255, 100, 100)
+        elseif frac <= 0.2 then
+            timerCol = rgb(255, math.floor(120 + 400 * frac), math.floor(100 + 200 * frac))
+        elseif frac <= 0.5 then
+            local t = (frac - 0.2) / 0.3
+            timerCol = rgb(255,
+                math.floor(200 + (C.accent.G * 255 - 200) * t),
+                math.floor(140 + (C.accent.B * 255 - 140) * t))
+        else
+            timerCol = C.accent
+        end
+        local hp = hud.lethal and rgb(255, 120, 120) or rgb(160, 210, 140)
+        local parts = {
+            { hud.siteB and "B plant" or "A plant", "", C.accent, C.muted },
+            { tostring(-(hud.damage or 0)), " health", hp, blend(hp, C.elevated, 120 / 255) },
+            {
+                string.format("%.1fs", hud.seconds),
+                expired and " exploding" or ((hud.defusing or false) and " defusing" or " explosion"),
+                timerCol,
+                blend(timerCol, C.elevated, 120 / 255),
+            },
+        }
+        local total = 2
+        local widths = {}
+        for i, part in ipairs(parts) do
+            local pw = 16 + textWidth(part[1], TEXT) + textWidth(part[2], TEXT)
+            widths[i] = pw
+            total = total + pw + 2
+        end
+        r.bomb.Size = UDim2.fromOffset(total, 24)
+        local x = 2
+        for i, part in ipairs(parts) do
+            local p = r.bombPills[i]
+            local tw1 = textWidth(part[1], TEXT)
+            local tw2 = textWidth(part[2], TEXT)
+            p.bg.Visible = true
+            p.bg.Position = UDim2.fromOffset(x, 2)
+            p.bg.Size = UDim2.fromOffset(widths[i], 20)
+            p.bg.BackgroundColor3 = C.child
+            p.label.Visible = true
+            p.label.Position = UDim2.fromOffset(x + 8, 0)
+            p.label.Size = UDim2.fromOffset(math.max(1, tw1 + 4), 24)
+            p.label.Text = part[1]
+            p.label.TextColor3 = part[3]
+            p.unit.Visible = true
+            p.unit.Position = UDim2.fromOffset(x + 8 + tw1, 0)
+            p.unit.Size = UDim2.fromOffset(math.max(1, tw2 + 4), 24)
+            p.unit.Text = part[2]
+            p.unit.TextColor3 = part[4]
+            x = x + widths[i] + 2
+        end
+    end
+
+    -- watermark ------------------------------------------------------------
+    local wmOn = valueOf("misc_other/6", 1) ~= 0
+    r.wm.Visible = wmOn
+    if wmOn then
+        local parts = {}
+        local function addPart(idx, text, unit)
+            if text ~= nil and text ~= "" and valueOf("misc_other/6/" .. idx, 1) ~= 0 then
+                parts[#parts + 1] = { text, unit or "" }
+            end
+        end
+        addPart(3, hud.user, "")
+        addPart(4, hud.map, "")
+        if hud.ping >= 0 then addPart(1, tostring(hud.ping), " ms") end
+        if hud.speed >= 0 then addPart(6, tostring(math.floor(smoothedSpeed + 0.5)), " u/s") end
+        addPart(0, tostring(math.floor(fpsSmooth + 0.5)), " fps")
+        if (hud.tickRate or 0) > 0 then addPart(5, tostring(hud.tickRate), " tick") end
+        addPart(2, os.date("%H:%M"), "")
+        local pillsW = 0
+        local widths = {}
+        for i, part in ipairs(parts) do
+            local pw = 16 + textWidth(part[1], TEXT) + textWidth(part[2], TEXT)
+            widths[i] = pw
+            pillsW = pillsW + pw + 2
+        end
+        r.wm.Size = UDim2.fromOffset(4 + r.wmLogoW + pillsW + 2, 24)
+        local x = 4 + r.wmLogoW
+        for i, part in ipairs(parts) do
+            local p = r.wmPills[i]
+            local tw1 = textWidth(part[1], TEXT)
+            local tw2 = textWidth(part[2], TEXT)
+            p.bg.Visible = true
+            p.bg.Position = UDim2.fromOffset(x, 2)
+            p.bg.Size = UDim2.fromOffset(widths[i], 20)
+            p.bg.BackgroundColor3 = C.child
+            p.label.Visible = true
+            p.label.Position = UDim2.fromOffset(x + 8, 0)
+            p.label.Size = UDim2.fromOffset(math.max(1, tw1 + 4), 24)
+            p.label.Text = part[1]
+            p.label.TextColor3 = C.accent
+            p.unit.Visible = true
+            p.unit.Position = UDim2.fromOffset(x + 8 + tw1, 0)
+            p.unit.Size = UDim2.fromOffset(math.max(1, tw2 + 4), 24)
+            p.unit.Text = part[2]
+            p.unit.TextColor3 = C.muted
+            x = x + widths[i] + 2
+        end
+        for i = #parts + 1, #r.wmPills do
+            local p = r.wmPills[i]
+            p.bg.Visible = false
+            p.label.Visible = false
+            p.unit.Visible = false
+        end
+    end
+
+    -- keybinds list --------------------------------------------------------
+    local rows = computeBindRows()
+    local sigParts = {}
+    for _, row in ipairs(rows) do
+        sigParts[#sigParts + 1] = row.label .. (row.toggle and "|t" or "|h") .. "|" .. row.extra
+    end
+    local sig = tostring(#rows) .. ":" .. table.concat(sigParts, ";")
+    local showKeys = valueOf("misc_hud/4", 1) ~= 0 and #rows > 0
+    r.keys.Visible = showKeys
+    if showKeys and sig ~= r.keysSig then
+        r.keysSig = sig
+        buildKeybindRows(r.keys, rows)
+    elseif not showKeys then
+        r.keysSig = ""
+    end
+
+    -- spectators -----------------------------------------------------------
+    local specList = hud.spectators
+    local specCount = type(specList) == "table" and #specList or 0
+    local specOn = valueOf("esp_other/1", 1) ~= 0 and specCount > 0
+    r.spec.Visible = specOn
+    if specOn then
+        local names = {}
+        for i, person in ipairs(specList) do
+            if type(person) == "table" then
+                names[i] = tostring(person.name or "?")
+            else
+                names[i] = tostring(person)
+            end
+        end
+        local specSig = table.concat(names, "\n")
+        if specSig ~= r.specSig then
+            r.specSig = specSig
+            rebuildSpectators(r.spec, specList)
+        end
+    else
+        r.specSig = ""
+    end
+
+    -- velocity counter + chart ---------------------------------------------
+    local counterOn = valueOf("misc_hud/2", 0) ~= 0
+    local chartOn = valueOf("misc_hud/3", 0) ~= 0
+    local hasSpeed = hud.speed >= 0
+    if hasSpeed and (counterOn or chartOn) then
+        history[#history + 1] = smoothedSpeed
+        if #history > 160 then table.remove(history, 1) end
+    end
+    local showVel = hasSpeed and (counterOn or chartOn) and #history > 0
+    r.vel.Visible = showVel
+    if showVel then
+        local cw = math.clamp(valueOf("misc_hud/3/2", 200), 120, 320)
+        local chh = math.clamp(valueOf("misc_hud/3/3", 44), 24, 80)
+        local speedStr = tostring(math.floor(smoothedSpeed + 0.5))
+        local unitStr = " u/s"
+        local pw = textWidth(speedStr, TEXT) + textWidth(unitStr, TEXT) + 16
+        local ph = 24
+        local w = chartOn and cw or (pw + 8)
+        local h = (counterOn and (ph + 8) or 0) + (chartOn and chh or 0) + ((counterOn and chartOn) and 4 or 0)
+        local offset = math.clamp(valueOf("misc_hud/3/1", 80), 20, 200)
+        r.vel.Size = UDim2.fromOffset(w, h)
+        r.vel.Position = UDim2.new(0.5, 0, 1, -offset)
+        local col = colorOf("misc_hud/3/0")
+        r.velCounter.Visible = counterOn
+        r.velSpeedLbl.Visible = counterOn
+        r.velUnitLbl.Visible = counterOn
+        local y = 0
+        if counterOn then
+            local px = math.floor((w - pw) / 2)
+            local sw = textWidth(speedStr, TEXT)
+            local uw = textWidth(unitStr, TEXT)
+            r.velCounter.Position = UDim2.fromOffset(px, y + 4)
+            r.velCounter.Size = UDim2.fromOffset(pw, ph)
+            r.velCounter.BackgroundColor3 = C.child
+            r.velSpeedLbl.Position = UDim2.fromOffset(px + 8, y + 4)
+            r.velSpeedLbl.Size = UDim2.fromOffset(sw + 4, ph)
+            r.velSpeedLbl.Text = speedStr
+            r.velSpeedLbl.TextColor3 = col
+            r.velUnitLbl.Position = UDim2.fromOffset(px + 8 + sw, y + 4)
+            r.velUnitLbl.Size = UDim2.fromOffset(uw + 4, ph)
+            r.velUnitLbl.Text = unitStr
+            r.velUnitLbl.TextColor3 = blend(col, C.child, 0.45)
+            y = y + ph + 12
+        end
+        local drawChart = chartOn and #history > 1
+        r.velChart.Visible = drawChart
+        r.velBase.Visible = drawChart
+        r.velDot.Visible = drawChart
+        if chartOn then
+            r.velChart.Position = UDim2.fromOffset(4, y + 4)
+            r.velChart.Size = UDim2.fromOffset(cw - 8, chh - 8)
+            r.velChart.BackgroundColor3 = C.child
+        end
+        if drawChart then
+            local n = #history
+            local base = y + chh - 8
+            local left = 8
+            local plotH = chh - 16
+            local peak = 50
+            for _, sample in ipairs(history) do
+                if sample > peak then peak = sample end
+            end
+            local targetScale = math.ceil(peak / 50) * 50
+            chartScale = chartScale + (targetScale - chartScale) * math.min(1, dt * 6)
+            local step = (cw - 16) / (n - 1)
+            r.velBase.Position = UDim2.fromOffset(left, base)
+            r.velBase.Size = UDim2.fromOffset(cw - 16, 1)
+            r.velBase.BackgroundColor3 = blend(Color3.new(1, 1, 1), C.child, 18 / 255)
+            local points = {}
+            for i, sample in ipairs(history) do
+                local py = math.floor(base - plotH * math.min(1, sample / chartScale))
+                local px = left + (i - 1) * step
+                points[i] = { px = px, py = py }
+            end
+            for i = 2, n do
+                local bar = r.velBars[i]
+                if not bar then
+                    bar = rect(r.vel, 0, 0, 0, 0, col, 0, 0)
+                    bar.ZIndex = 3
+                    local g = Instance.new("UIGradient")
+                    g.Rotation = 90
+                    g.Transparency = NumberSequence.new({
+                        NumberSequenceKeypoint.new(0, 0.82),
+                        NumberSequenceKeypoint.new(1, 1),
+                    })
+                    g.Parent = bar
+                    r.velBars[i] = bar
+                end
+                bar.Visible = true
+                bar.BackgroundColor3 = col
+                local top = points[i].py
+                bar.Position = UDim2.fromOffset(left + (i - 2) * step, top)
+                bar.Size = UDim2.fromOffset(step + 0.5, math.max(0, base - top))
+            end
+            for i = n + 1, #r.velBars do
+                if r.velBars[i] then r.velBars[i].Visible = false end
+            end
+            for i = 2, n do
+                local a, b = points[i - 1], points[i]
+                local dx, dy = b.px - a.px, b.py - a.py
+                local len = math.sqrt(dx * dx + dy * dy)
+                local seg = r.velSegs[i]
+                if not seg then
+                    seg = Instance.new("Frame")
+                    seg.BorderSizePixel = 0
+                    seg.AnchorPoint = Vector2.new(0.5, 0.5)
+                    seg.BackgroundColor3 = col
+                    seg.ZIndex = 6
+                    seg.Parent = r.vel
+                    r.velSegs[i] = seg
+                end
+                seg.Visible = true
+                seg.BackgroundColor3 = col
+                seg.Position = UDim2.fromOffset((a.px + b.px) / 2, (a.py + b.py) / 2)
+                seg.Size = UDim2.fromOffset(math.max(0.01, len), 1.5)
+                seg.Rotation = math.deg(math.atan2(dy, dx))
+            end
+            for i = n + 1, #r.velSegs do
+                if r.velSegs[i] then r.velSegs[i].Visible = false end
+            end
+            local last = points[n]
+            r.velDot.Position = UDim2.fromOffset(last.px, last.py)
+            r.velDot.BackgroundColor3 = col
+            r.velDot.Size = UDim2.fromOffset(4, 4)
+        else
+            for i = 2, #r.velBars do
+                if r.velBars[i] then r.velBars[i].Visible = false end
+            end
+            for i = 2, #r.velSegs do
+                if r.velSegs[i] then r.velSegs[i].Visible = false end
+            end
+        end
+    end
+
+    -- notifications --------------------------------------------------------
+    local y = 0
+    local t = now()
+    local i = 1
+    while i <= #notices do
+        local n = notices[i]
+        local age = t - n.start
+        if age > n.duration then
+            if n.frame then n.frame:Destroy() end
+            table.remove(notices, i)
+        else
+            if not n.frame or not n.frame.Parent then
+                buildNoticeFrame(n, r.notes)
+            end
+            local a = math.clamp(math.min(age * 6, (n.duration - age) / (0.2 * n.duration)), 0, 1)
+            n.frame.Position = UDim2.fromOffset(15 - 32 * (1 - a), y)
+            n.frame.GroupTransparency = 1 - a
+            y = y + 27
+            i = i + 1
+        end
+    end
+end
+
+-- ============================================================================
+-- input
+-- ============================================================================
+
+local function onInputBegan(input, gameProcessed)
+    local ut = input.UserInputType
+    local k = keyFromInput(input)
+    if k and not gameProcessed then downKeys[k] = true end
+
+    if state.listening ~= "" and state.open then
+        if ut == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.Escape then
+            local lid = state.listening
+            local v = values[lid]
+            if v then v.key = "" end
+            state.listening = ""
+            refreshAll()
+            if activePopup and activePopup.render then activePopup.render() end
+            emitChange(lid)
+            return
+        elseif k then
+            local lid = state.listening
+            local v = values[lid]
+            if v then v.key = k end
+            state.listening = ""
+            refreshAll()
+            if activePopup and activePopup.render then activePopup.render() end
+            emitChange(lid)
+            return
+        end
+    end
+
+    if ut == Enum.UserInputType.Keyboard then
+        local kc = input.KeyCode
+        if kc == Enum.KeyCode.Escape then
+            if activePopup then
+                closePopup()
+                return
+            end
+            if state.searching then
+                closeSearch()
+                return
+            end
+        end
+        if not gameProcessed then
+            if kc == Enum.KeyCode.RightShift and focusedBox == nil and state.listening == "" then
+                toggleMenu()
+                return
+            end
+            if state.open and kc == Enum.KeyCode.F and focusedBox == nil
+                and (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)) then
+                if state.searching then closeSearch() else openSearch() end
+                return
+            end
+            if k and acceptKeys() then
+                local ids = {}
+                for id, v in pairs(values) do
+                    if v.key == k and (v.mode or 0) == 0 then
+                        ids[#ids + 1] = id
+                    end
+                end
+                if #ids > 0 then
+                    local structural = false
+                    for _, id in ipairs(ids) do
+                        local v = values[id]
+                        if v then
+                            v.n = (v.n ~= 0) and 0 or 1
+                            emitChange(id)
+                            if id == "legitbot_master/0" then structural = true end
+                        end
+                    end
+                    refreshAll()
+                    if structural and state.page == 1 and state.open then
+                        renderWindow()
+                    end
+                end
+            end
+        end
+    elseif ut == Enum.UserInputType.MouseButton2 then
+        if state.open and activePopup == nil and focusedBox == nil then
+            if hoveredBind and hoveredBind.id then
+                openBindPopup(hoveredBind.v, hoveredBind.anchor, hoveredBind.id)
+            elseif hoveredCatalog and hoveredCatalog.btn and hoveredCatalog.btn.Parent then
+                openDetailsPopup(
+                    hoveredCatalog.tab, hoveredCatalog.item, hoveredCatalog.id,
+                    hoveredCatalog.btn, rawNumber(hoveredCatalog.id, 0)
+                )
+            end
+        end
+    end
+end
+
+local function onInputEnded(input)
+    local k = keyFromInput(input)
+    if k then downKeys[k] = false end
+    if dragActive and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        dragActive = false
+        local fin = dragFinish
+        dragUpdate, dragFinish = nil, nil
+        if fin then pcall(fin, input) end
+    end
+end
+
+local function onInputChanged(input)
+    if not dragActive then return end
+    local ut = input.UserInputType
+    if ut == Enum.UserInputType.MouseMovement or ut == Enum.UserInputType.Touch then
+        if dragUpdate then dragUpdate(input) end
+    end
+end
+
+-- ============================================================================
+-- frame loop
+-- ============================================================================
+
+local lastGuiX, lastGuiY = -1, -1
+
+local function frame(dt)
+    if not gui then return end
+    dt = math.min(math.max(dt, 0.001), 0.1)
+    fpsSmooth = fpsSmooth + (1 / dt - fpsSmooth) * math.min(1, dt * 10)
+    local sz = gui.AbsoluteSize
+    if sz.X ~= lastGuiX or sz.Y ~= lastGuiY then
+        lastGuiX, lastGuiY = sz.X, sz.Y
+        updateScale()
+    end
+    if animPill and animPill.pill and animPill.pill.Parent then
+        state.pillX = state.pillX + (animPill.target - state.pillX) * math.min(1, 18 * dt)
+        if math.abs(animPill.target - state.pillX) < 0.05 then
+            state.pillX = animPill.target
+        end
+        animPill.pill.Position = UDim2.fromOffset(4 + state.pillX, 4)
+        paintTabs(animPill)
+    end
+    for _, c in ipairs(animChecks) do
+        if c.fill.Parent then
+            local on = checked(c.v)
+            c.t = c.t + ((on and 1 or 0) - c.t) * math.min(1, 19 * dt)
+            c.fill.BackgroundTransparency = 1 - c.t
+            local col = (c.getHover() or on or isHighlight(c.id)) and C.text or C.dim
+            if c.lbl.TextColor3 ~= col then c.lbl.TextColor3 = col end
+        end
+    end
+    for _, h in ipairs(animHighlights) do
+        if h.hi.Parent then
+            local active = isHighlight(h.id)
+            if active then
+                local a = (h.maxA or 65) * math.min(1, math.max(0, state.highlightUntil - now()))
+                h.hi.BackgroundTransparency = 1 - a / 255
+                h.wasOn = true
+            elseif h.wasOn then
+                h.hi.BackgroundTransparency = 1
+                h.wasOn = false
+            end
+        end
+    end
+    updateHud(dt)
+end
+
+-- ============================================================================
+-- public API
+-- ============================================================================
+
+local conns = {}
+
+Velocity.state = state
+Velocity.configs = profiles
+
+Velocity.get = function(id, fallback)
+    return valueOf(id, fallback)
+end
+
+Velocity.getRaw = function(id, fallback)
+    local v = values[id]
+    if not v then return fallback end
+    return v.n
+end
+
+Velocity.getColor = function(id, fallbackAlpha)
+    return colorOf(id), colorAlphaOf(id, fallbackAlpha or 1)
+end
+
+Velocity.set = function(id, n)
+    local v = values[id]
+    if not v then return false end
+    v.n = tonumber(n) or v.n
+    refreshAll()
+    emitChange(id)
+    return true
+end
+
+Velocity.setBind = function(id, key, mode)
+    local v = values[id]
+    if not v then return false end
+    v.key = key or ""
+    if mode ~= nil then v.mode = math.clamp(math.floor(mode), 0, 2) end
+    refreshAll()
+    emitChange(id)
+    return true
+end
+
+Velocity.getBind = function(id)
+    local v = values[id]
+    if not v then return nil, 0 end
+    return v.key, v.mode or 0
+end
+
+Velocity.toggle = toggleMenu
+
+Velocity.open = function()
+    setOpen(true)
+end
+
+Velocity.close = function()
+    setOpen(false)
+end
+
+Velocity.setTheme = function(i)
+    state.theme = math.clamp(math.floor(i or 1), 1, #themes)
+    setTheme(state.theme)
+    renderWindow()
+end
+
+Velocity.notify = function(spans, miss)
+    if type(spans) == "string" then spans = { spans } end
+    pushNotice(miss and true or false, spans)
+end
+
+Velocity.logHit = function(name, amount, region)
+    if valueOf("misc_impacts/0", 1) == 0 then return end
+    pushNotice(false, { "hit ", tostring(name), " for ", tostring(amount), " in ", tostring(region) })
+end
+
+Velocity.logMiss = function(reason)
+    if valueOf("misc_impacts/3", 1) == 0 then return end
+    pushNotice(true, { "missed ", "shot", " due to ", tostring(reason) })
+end
+
+Velocity.destroy = function()
+    if not gui then return end
+    closePopup()
+    for _, c in ipairs(conns) do
+        pcall(function() c:Disconnect() end)
+    end
+    conns = {}
+    pcall(function() gui:Destroy() end)
+    gui = nil
+end
+
+Velocity.onChange = nil
+
+-- ============================================================================
+-- bootstrap
+-- ============================================================================
+
+setTheme(state.theme)
+readProfiles()
+
+gui = Instance.new("ScreenGui")
+gui.Name = "VelocityUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = false
+gui.DisplayOrder = 100000
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+do
+    if executor.syn and type(executor.syn.protect_gui) == "function" then
+        pcall(executor.syn.protect_gui, gui)
+    end
+    if type(executor.protect_gui) == "function" then
+        pcall(executor.protect_gui, gui)
+    end
+    local parented = false
+    if type(executor.gethui) == "function" then
+        parented = pcall(function() gui.Parent = executor.gethui() end)
+    end
+    if not parented then
+        parented = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+    end
+    if not parented then
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+end
+
+hudLayer = Instance.new("Frame")
+hudLayer.Name = "Hud"
+hudLayer.BackgroundTransparency = 1
+hudLayer.BorderSizePixel = 0
+hudLayer.Position = UDim2.fromOffset(0, 0)
+hudLayer.Size = UDim2.fromOffset(1280, 720)
+hudLayer.ZIndex = 1
+hudLayer.Parent = gui
+hudScaleObj = Instance.new("UIScale")
+hudScaleObj.Scale = 1
+hudScaleObj.Parent = hudLayer
+
+window = Instance.new("Frame")
+window.Name = "Window"
+window.AnchorPoint = Vector2.new(0.5, 0.5)
+window.Position = UDim2.new(0.5, 0, 0.5, 0)
+window.Size = UDim2.fromOffset(W, H)
+window.BackgroundColor3 = C.window
+window.BackgroundTransparency = 0
+window.BorderSizePixel = 0
+window.ClipsDescendants = false
+window.ZIndex = 5
+window.Parent = gui
+corner(window, 12)
+windowStroke = Instance.new("UIStroke")
+windowStroke.Color = C.accent
+windowStroke.Transparency = 0.86
+windowStroke.Thickness = 1
+windowStroke.Parent = window
+windowScaleObj = Instance.new("UIScale")
+windowScaleObj.Scale = 1
+windowScaleObj.Parent = window
+
+content = Instance.new("Frame")
+content.Name = "Content"
+content.BackgroundTransparency = 1
+content.BorderSizePixel = 0
+content.Size = UDim2.fromScale(1, 1)
+content.Parent = window
+
+updateScale()
+renderWindow()
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(frame)
+conns[#conns + 1] = UserInputService.InputBegan:Connect(onInputBegan)
+conns[#conns + 1] = UserInputService.InputEnded:Connect(onInputEnded)
+conns[#conns + 1] = UserInputService.InputChanged:Connect(onInputChanged)
+conns[#conns + 1] = UserInputService.WindowFocusReleased:Connect(function()
+    for k in pairs(downKeys) do downKeys[k] = false end
+    dragActive = false
+    dragUpdate, dragFinish = nil, nil
+end)
+
+return Velocity
